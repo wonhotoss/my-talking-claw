@@ -23,6 +23,11 @@ port="${STUDIO_PORT:-8300}"
 # Same devices and playback level as the audio loop in rpi-up.sh.
 audio_device="${AUDIO_DEVICE:-ReSpeaker}"
 playback_gain_db="${AUDIO_PLAYBACK_GAIN_DB:--12}"
+# Lower than the loop's 0.5: silero scores a child's voice lower (2026-11-28, saved takes, per 80 ms
+# frame: child max p median 0.88 / min 0.64 against dad 0.99 / 0.94; child F0 ~370 Hz vs 140 Hz),
+# so borderline child takes ended as "딸기님이 안 들렸어요". At 0.3 dad's takes are unchanged and the
+# child's voiced span grows 600 -> 840 ms (median). A false "voiced" here only lengthens a take.
+vad_threshold="${VAD_THRESHOLD:-0.3}"
 kiosk_profile="$HOME/.config/claw-record-kiosk"
 
 # The two screen helpers are rpi-up.sh's (see there for the day-11 reason behind naming outputs).
@@ -64,7 +69,7 @@ fi
 
 tmux new-session -d -s "$session" -n studio -c "$repo/audio"
 tmux send-keys -t "$session:studio" \
-  "AUDIO_INPUT_DEVICE=$audio_device AUDIO_OUTPUT_DEVICE=$audio_device AUDIO_PLAYBACK_GAIN_DB=$playback_gain_db \
+  "AUDIO_INPUT_DEVICE=$audio_device AUDIO_OUTPUT_DEVICE=$audio_device AUDIO_PLAYBACK_GAIN_DB=$playback_gain_db VAD_THRESHOLD=$vad_threshold \
 uv run python -m app.voice_studio '$checklist' --port $port" C-m
 
 screen_keep_on
