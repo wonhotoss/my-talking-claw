@@ -1,4 +1,5 @@
 import asyncio
+import datetime
 import json
 import os
 import time
@@ -72,11 +73,19 @@ def test_a_request_launches_after_the_device_is_quiet(tmp_path: Path) -> None:
     (tmp_path / "switch.json").write_text(json.dumps({"to": "record"}), encoding="utf-8")
     log: list[str] = []
 
-    asyncio.run(make_switcher(tmp_path, busy_then_quiet(), log).tick(time.time()))
+    now = time.time()
+
+    asyncio.run(make_switcher(tmp_path, busy_then_quiet(), log).tick(now))
 
     assert log == ["record 전환 요청: record", "launch record"]
-    # Consumed: the stack that comes back must not switch again.
+    # Taken: the stack that comes back must not switch again, and the home's git
+    # still sees the request (written and taken within one turn) - every time,
+    # since the time taken differs.
     assert not (tmp_path / "switch.json").exists()
+    assert json.loads((tmp_path / "switch.done.json").read_text(encoding="utf-8")) == {
+        "to": "record",
+        "taken_at": datetime.datetime.fromtimestamp(now).isoformat(timespec="seconds"),
+    }
 
 
 def test_a_stuck_turn_switches_at_the_limit(tmp_path: Path) -> None:

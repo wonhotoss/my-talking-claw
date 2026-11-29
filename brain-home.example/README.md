@@ -27,7 +27,7 @@ trusted"). 그러면 두뇌가 `memory.md`도 `schedule/`도 못 쓰고 턴마�
 | `host.json` | 호스트 동작(선택): `wait_notice_seconds`·`wait_notice` — 첫 문장이 그 시간 안에 안 나오면 호스트가 끼워 넣는 한 문장 | 관리자, **두뇌** | 게이트웨이 재시작 |
 | `.claude/settings.json` | 모델·권한 모드·허용/금지 도구 | **관리자만** (두뇌는 읽기만) | 게이트웨이 재시작 |
 | `schedule/*.json` | 나중에 할 일 | 두뇌(Write), 관리자 | 스케줄러 다음 폴링(기본 5초) |
-| `switch.json` | 녹음기로 넘기기 `{"to": "record"}` — 게이트웨이가 기기가 조용해진 뒤 `scripts/rpi-switch.sh record`를 분리 실행(`agent-gateway/app/switcher.py`). 2분 넘은 요청·잘못된 요청은 `switch.failed.json` | 두뇌(Write) | 다음 폴링 + 말이 끝날 때까지 |
+| `switch.json` | 녹음기로 넘기기 `{"to": "record"}` — 게이트웨이가 기기가 조용해진 뒤 `scripts/rpi-switch.sh record`를 분리 실행(`agent-gateway/app/switcher.py`). 받은 요청은 받은 시각과 함께 `switch.done.json`(한 턴 안에서 쓰고 받아도 집의 git에 남게), 2분 넘은 요청·잘못된 요청은 `switch.failed.json` | 두뇌(Write) | 다음 폴링 + 말이 끝날 때까지 |
 | `session.json` | 세션 id | 게이트웨이 | 런타임. 지우면 새 세션. git에서 제외 |
 | `.git/` | 이 집의 변경 기록 | 게이트웨이 | `git -C ~/claw-home log -p`로 보고 `git revert`로 되돌린다. 기기 밖으로 나가지 않는다 |
 

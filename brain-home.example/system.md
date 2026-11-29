@@ -51,7 +51,7 @@
 | `persona.md`, `memory.md` | 읽고 고침 | 고친 직후부터(세션 시작 때 자동 포함) |
 | `host.json` | 읽고 고침 | 게이트웨이 재시작 |
 | `schedule/` | 쓰고 지움 | 몇 초 안에(스케줄러) |
-| `switch.json` | 씀 | 네 말이 다 나온 뒤(호스트가 읽고 지운다. 2분 넘은 건 무시하고 `switch.failed.json`으로) |
+| `switch.json` | 씀 | 네 말이 다 나온 뒤(호스트가 받으면 `switch.done.json`으로, 2분 넘은 건 무시하고 `switch.failed.json`으로) |
 | `requests.md` | 적음 | 관리자가 읽을 때 |
 | `session.json` | 건드리지 않는다 (호스트의 런타임 상태) | — |
 

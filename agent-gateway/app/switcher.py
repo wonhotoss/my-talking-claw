@@ -13,12 +13,14 @@ heard, so the gateway waits until the device has stopped talking. Then it runs
 gateway down with the stack (rpi-switch.sh: the other side down, then the target
 up; its log is ~/claw-data/switch.log).
 
-A request older than `stale_seconds` is never acted on - after the recorder hands
-back, a leftover file must not switch again. Like the scheduler, a bad file is
-moved aside loudly instead of crashing: its author is the model.
+A taken request becomes switch.done.json, with the time it was taken. A request older than `stale_seconds`
+is never acted on - after the recorder hands back, a leftover file must not switch
+again. Like the scheduler, a bad file is moved aside (switch.failed.json) loudly
+instead of crashing: its author is the model.
 """
 
 import asyncio
+import datetime
 import json
 import subprocess
 import sys
@@ -123,6 +125,9 @@ class switcher:
         timing: switch_timing,
     ) -> None:
         self.request = home / "switch.json"
+        # Moved, not deleted: the brain writes and the host takes the request in
+        # one turn, so a deleted file would leave the home's git with no trace.
+        self.accepted = home / "switch.done.json"
         self.rejected = home / "switch.failed.json"
         self.events = events
         # Called with a summary, so the home's history shows the request and its fate.
@@ -151,6 +156,9 @@ class switcher:
             self.reject(f"stale ({age:.0f}s old)")
             return
 
+        # With the time taken, so every request is a change git can see.
+        taken_at = datetime.datetime.fromtimestamp(now).isoformat(timespec="seconds")
+        self.accepted.write_text(json.dumps({"to": target, "taken_at": taken_at}), encoding="utf-8")
         self.request.unlink()
         self.record(f"전환 요청: {target}")
         log(f"switch to {target} requested; waiting for the device to go quiet")
