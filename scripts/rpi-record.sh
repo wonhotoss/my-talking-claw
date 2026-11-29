@@ -6,6 +6,9 @@
 #   scripts/rpi-record.sh        start the studio and its kiosk (creates the checklist on first run)
 #   scripts/rpi-record.sh down   stop it, restore screen blanking; then scripts/rpi-up.sh again
 #
+# scripts/rpi-switch.sh record|stack does the down-then-up in one step, detached; the studio's
+# start screen has a button for `stack`, and shows the phone URL as a QR code.
+#
 # The same page opens on a phone at http://<rpi>:8300, so a parent can press the buttons.
 # CHECKLIST picks another CSV for a later campaign (columns of audio/app/voice_checklist.py).
 # Voices are biometric: the checklist and the WAVs stay in ~/claw-data on this host, not in git.

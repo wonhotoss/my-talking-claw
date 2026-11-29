@@ -13,26 +13,38 @@ campaign is a new CSV, not a new app.
   uv run python -m app.voice_studio ~/claw-data/voices/checklist.csv [--port 8300]
 
 One worker thread does everything that touches audio, in the order the buttons
-were pressed; the HTTP threads only queue actions and read the state. "stop"
-is the exception: it must reach a recording that is already running.
+were pressed; the HTTP threads only queue actions and read the state. Two are
+handled on the spot: "stop" must reach a recording that is already running,
+and "switch_stack" hands the device back to the stack (scripts/rpi-switch.sh),
+which kills this process.
+
+The start screen shows the phone URL as a QR code, made here (segno) because
+the device may be offline; the address is looked up on every request, since
+it changes when the device moves.
 """
 
 import argparse
+import io
 import json
 import os
 import queue
+import socket
+import subprocess
 import sys
 import threading
 import traceback
+from collections.abc import Callable
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from typing import Protocol
 
 import numpy as np
+import segno
 
 from app import voice_checklist as checklist
 from app.voice_recorder import level_report, pending, save, stops_on_request, take, whole_take
 
 page_path = os.path.join(os.path.dirname(__file__), "voice_studio.html")
+switch_script = os.path.join(os.path.dirname(__file__), "..", "..", "scripts", "rpi-switch.sh")
 
 # Which buttons mean something in which phase. Anything else (a double tap that
 # queued twice, say) is logged and dropped when its turn comes.
@@ -43,7 +55,35 @@ allowed_actions = {
     "review": {"keep", "play", "record", "skip", "home"},
     "problem": {"record", "skip", "home"},
     "finished": {"home"},
+    # The switch script is taking this process down.
+    "switching": set(),
 }
+
+
+def lan_address() -> str | None:
+    """The address a phone on the same network reaches us at. None without a
+    network: the studio still records, there is just no QR."""
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        try:
+            # A UDP connect sends nothing; it only picks the outgoing interface.
+            probe.connect(("10.254.254.254", 1))
+        except OSError:
+            return None
+
+        return probe.getsockname()[0]
+
+
+def qr_svg(text: str) -> bytes:
+    out = io.BytesIO()
+    segno.make(text, error="m").save(out, kind="svg", scale=6, border=2, dark="#000", light="#fff", xmldecl=False)
+
+    return out.getvalue()
+
+
+def launch_detached(command: list[str]) -> None:
+    """The script detaches itself as well; this only keeps it out of our way."""
+    subprocess.Popen(command, start_new_session=True, stdin=subprocess.DEVNULL,
+                     stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 
 class device_like(Protocol):
@@ -74,10 +114,11 @@ def chips(item: dict[str, str]) -> list[str]:
 
 
 class studio:
-    def __init__(self, path: str, device: device_like) -> None:
+    def __init__(self, path: str, device: device_like, port: int) -> None:
         self.path = path
         self.root = os.path.dirname(path)
         self.device = device
+        self.port = port
         self.rows = checklist.read_rows(path)
         # (session, person) being recorded; None on the start screen.
         self.block: tuple[str, str] | None = None
@@ -112,6 +153,26 @@ class studio:
     def announce(self, text: str) -> None:
         with self.lock:
             self.status = text
+
+    def phone_url(self) -> str | None:
+        address = lan_address()
+
+        return None if address is None else f"http://{address}:{self.port}"
+
+    def switch_to_stack(self, launch: Callable[[list[str]], None]) -> bool:
+        """Only from the start screen: a stray tap must not end a take or a
+        sitting halfway. True when the switch was started."""
+        with self.lock:
+            if self.phase != "choose":
+                log(f"refused switch_stack in phase {self.phase!r}")
+                return False
+
+            self.phase = "switching"
+
+        log("switching to the stack")
+        launch([switch_script, "stack"])
+
+        return True
 
     def process(self, action: dict) -> None:
         name = action["action"]
@@ -192,6 +253,7 @@ class studio:
 
             return {
                 "phase": self.phase,
+                "phone_url": self.phone_url(),
                 "status": self.status,
                 "message": self.message,
                 "live_dbfs": self.device.live_dbfs if self.phase == "recording" else None,
@@ -249,6 +311,13 @@ def make_handler(app: studio) -> type[BaseHTTPRequestHandler]:
                 self.reply(200, "text/html; charset=utf-8", page)
             elif self.path == "/state":
                 self.reply(200, "application/json", json.dumps(app.state(), ensure_ascii=False).encode("utf-8"))
+            elif self.path.startswith("/qr.svg"):
+                url = app.phone_url()
+
+                if url is None:
+                    self.reply(404, "text/plain", b"no network")
+                else:
+                    self.reply(200, "image/svg+xml", qr_svg(url))
             else:
                 self.reply(404, "text/plain", b"not found")
 
@@ -261,6 +330,10 @@ def make_handler(app: studio) -> type[BaseHTTPRequestHandler]:
 
             if action["action"] == "stop":
                 app.stop.set()
+            elif action["action"] == "switch_stack":
+                if not app.switch_to_stack(launch_detached):
+                    self.reply(409, "text/plain", "녹음 중엔 전환하지 않는다 - 처음 화면에서".encode("utf-8"))
+                    return
             else:
                 app.actions.put(action)
 
@@ -285,7 +358,7 @@ def main() -> None:
     # Opens the capture stream now: a ReSpeaker still held by the audio loop
     # fails here, at start, not at the first take.
     next(device.frames)
-    app = studio(os.path.expanduser(arguments.checklist), device)
+    app = studio(os.path.expanduser(arguments.checklist), device, arguments.port)
     threading.Thread(target=app.work_forever, daemon=True).start()
     log(f"ready: http://{arguments.host}:{arguments.port}/  ({arguments.checklist})")
     ThreadingHTTPServer((arguments.host, arguments.port), make_handler(app)).serve_forever()

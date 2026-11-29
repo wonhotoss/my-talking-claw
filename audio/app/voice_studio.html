@@ -93,8 +93,17 @@
   .blocks button { min-height: 96px; font-size: 24px; }
   .blocks button.done { opacity: .4; }
   .blocks small { display: block; font-size: 18px; font-weight: 400; color: var(--dim); }
+  .choose { display: flex; gap: 16px; align-items: center; width: 100%; max-width: 760px; }
+  .choose .blocks { flex: 1; grid-template-columns: repeat(2, 1fr); }
+  .choose .blocks button { min-height: 64px; font-size: 20px; }
+  .choose .blocks small { font-size: 15px; }
+  .phone { width: 200px; display: flex; flex-direction: column; align-items: center; gap: 6px; color: var(--dim); font-size: 15px; }
+  .phone img { width: 180px; height: 180px; border-radius: 8px; background: #fff; }
+  .phone .url { color: var(--text); font-size: 14px; word-break: break-all; }
+  button.armed { background: var(--warn); color: #1b1200; }
   .hidden { display: none !important; }
   @media (max-width: 600px) {
+    .phone { display: none; }   /* already on the phone */
     .prompt { font-size: 64px; }
     .prompt.long { font-size: 30px; }
     .question { font-size: 28px; }
@@ -148,6 +157,27 @@
     }
   }
 
+  // Leaving the studio takes two taps: the first arms the button for 3 s.
+  function switchButton() {
+    const button = el("button", "", "녹음 끝내고 기본 화면으로");
+    let armed = null;
+    button.onclick = () => {
+      if (armed) {
+        clearTimeout(armed);
+        act("switch_stack");
+        return;
+      }
+      button.classList.add("armed");
+      button.textContent = "한 번 더 누르면 전환해요";
+      armed = setTimeout(() => {
+        armed = null;
+        button.classList.remove("armed");
+        button.textContent = "녹음 끝내고 기본 화면으로";
+      }, 3000);
+    };
+    return button;
+  }
+
   function drawChoose(state) {
     const grid = el("div", "blocks");
     for (const block of state.blocks) {
@@ -156,9 +186,27 @@
       button.onclick = () => act("choose", { session: block.session, person: block.person });
       grid.append(button);
     }
+    const phone = el("div", "phone");
+    if (state.phone_url) {
+      const qr = el("img");
+      qr.src = `/qr.svg?for=${encodeURIComponent(state.phone_url)}`;
+      qr.alt = state.phone_url;
+      phone.append(qr, el("div", "", "폰으로 찍으면 여기서 조작"), el("div", "url", state.phone_url));
+    } else {
+      phone.append(el("div", "", "네트워크가 없어 폰으로는 못 열어요"));
+    }
+    const row = el("div", "choose");
+    row.append(grid, phone);
     const total = state.blocks.reduce((sum, block) => sum + block.total, 0);
     const done = state.blocks.reduce((sum, block) => sum + block.done, 0);
-    main.replaceChildren(el("div", "kind", `녹음할 묶음을 고르세요 · 전체 ${done}/${total}`), grid);
+    main.replaceChildren(el("div", "kind", `녹음할 묶음을 고르세요 · 전체 ${done}/${total}`), row);
+    buttons([]);
+    footer.append(switchButton());
+  }
+
+  function drawSwitching() {
+    main.replaceChildren(el("div", "prompt long", "기본 화면으로 바꾸는 중…"),
+      el("div", "message", "녹음기가 꺼지고 잠시 뒤 얼굴이 떠요"));
     buttons([]);
   }
 
@@ -222,6 +270,7 @@
     if (shape !== lastDrawn) {
       lastDrawn = shape;
       if (state.phase === "choose") drawChoose(state);
+      else if (state.phase === "switching") drawSwitching();
       else if (state.phase === "finished") drawFinished(state);
       else drawItem(state);
     }

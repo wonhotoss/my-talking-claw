@@ -34,7 +34,7 @@ def make_studio(tmp_path, results: list[take | np.ndarray]) -> tuple[studio, fak
     checklist.write_rows(path, checklist.build_rows())
     device = fake_device(results)
 
-    return studio(path, device), device
+    return studio(path, device, 8300), device
 
 
 def test_starts_on_the_block_chooser(tmp_path) -> None:
@@ -123,6 +123,40 @@ def test_a_block_with_nothing_left_is_finished(tmp_path) -> None:
     app.process({"action": "choose", "session": "1", "person": "house"})
 
     assert app.state()["phase"] == "finished"
+
+
+def test_switch_to_the_stack_runs_the_switch_script_from_the_start_screen(tmp_path) -> None:
+    app, _ = make_studio(tmp_path, [])
+    launched: list[list[str]] = []
+
+    assert app.switch_to_stack(launched.append)
+    assert app.state()["phase"] == "switching"
+    assert launched[0][0].endswith("rpi-switch.sh")
+    assert launched[0][1:] == ["stack"]
+
+
+def test_switch_is_refused_in_the_middle_of_a_sitting(tmp_path) -> None:
+    app, _ = make_studio(tmp_path, [])
+    app.process({"action": "choose", "session": "1", "person": "dad"})
+    launched: list[list[str]] = []
+
+    assert not app.switch_to_stack(launched.append)
+    assert launched == []
+    assert app.state()["phase"] == "prompt"
+
+
+def test_phone_url_uses_the_studio_port(tmp_path) -> None:
+    app, _ = make_studio(tmp_path, [])
+    url = app.state()["phone_url"]
+
+    # None only without any network route.
+    assert url is None or (url.startswith("http://") and url.endswith(":8300"))
+
+
+def test_qr_is_an_svg() -> None:
+    from app.voice_studio import qr_svg
+
+    assert qr_svg("http://192.168.0.10:8300").lstrip().startswith(b"<svg")
 
 
 def test_wake_command_prompt_splits_word_and_question(tmp_path) -> None:
