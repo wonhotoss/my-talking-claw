@@ -35,6 +35,8 @@ import {
   viseme_shapes,
 } from "./face_shapes";
 import type { face_mood, mouth_shape, spring_state } from "./face_shapes";
+import { eye_part, face_parts_url, flap_part, mood_parts, viseme_parts } from "./face_parts";
+import type { face_part, face_parts } from "./face_parts";
 import {
   advance_span_cursor,
   caption_lines,
@@ -44,6 +46,9 @@ import {
 import type { playback_clock, speech_segment, speech_track } from "./speech_track";
 
 export type face_view_props = {
+  // The child's drawn face, or null for the built-in parametric one. Fixed for
+  // the page's lifetime (main.tsx loads it before the first render).
+  parts: face_parts | null;
   mood: face_mood;
   // What the system is doing right now, shown in the caption area while the
   // face is not speaking. Empty shows nothing (the kiosk at rest).
@@ -208,6 +213,64 @@ function flap_shape(level: number, time: number): mouth_shape {
   };
 }
 
+// The drawn face's counterpart of speaking_shape: no in-betweens, the drawing
+// of the current viseme's group - a swap, like a hand-drawn cartoon.
+function speaking_part(
+  track: speech_track,
+  time: number,
+  level: number,
+  cursor: { current: number },
+): string {
+  if (track.visemes.length === 0) {
+    return flap_part(level, time);
+  }
+
+  cursor.current = advance_span_cursor(track.visemes, cursor.current, time);
+
+  return viseme_parts[track.visemes[cursor.current].viseme];
+}
+
+// Drawn parts that swap (eyes, mouths) are all mounted, hidden; the loop shows
+// one per slot by its visibility attribute, so a swap never waits on decoding.
+function part_image(found: face_part, hidden: boolean, class_name: string) {
+  return (
+    <image
+      key={found.key}
+      data-part={found.key}
+      className={class_name}
+      href={`${face_parts_url}${found.file}`}
+      x={found.box.left}
+      y={found.box.top}
+      width={found.box.width}
+      height={found.box.height}
+      preserveAspectRatio="none"
+      visibility={hidden ? "hidden" : "visible"}
+    />
+  );
+}
+
+function parts_with_prefix(parts: face_parts, prefix: string): face_part[] {
+  return Object.values(parts.parts).filter((found) => found.key.startsWith(prefix));
+}
+
+// Show next in place of previous; true if anything changed.
+function swap_part(nodes: Map<string, Element>, previous: string, next: string): boolean {
+  if (previous === next) {
+    return false;
+  }
+
+  const node = nodes.get(next);
+
+  if (node === undefined) {
+    throw new Error(`drawn part ${next} was not mounted`);
+  }
+
+  nodes.get(previous)?.setAttribute("visibility", "hidden");
+  node.setAttribute("visibility", "visible");
+
+  return true;
+}
+
 export function face_view(props: face_view_props) {
   const svg_ref = useRef<SVGSVGElement | null>(null);
   const mouth_ref = useRef<SVGPathElement | null>(null);
@@ -246,6 +309,11 @@ export function face_view(props: face_view_props) {
   const last_gaze_ref = useRef(rest_gaze_transform);
   const last_brow_ref = useRef(rest_brow_transform);
   const last_clip_ref = useRef("");
+  // Which drawing each swapping slot shows. The open eyes are mounted visible
+  // (reduced motion never blinks, so the loop may never pick an eye); the
+  // mouth is shown by the first frame.
+  const shown_mouth_part_ref = useRef("");
+  const shown_eye_part_ref = useRef("eyes_open");
 
   // The spoken sentence changes a handful of times per utterance, which is a
   // discrete event, so it goes through React. The karaoke sweep inside it is
@@ -262,15 +330,23 @@ export function face_view(props: face_view_props) {
     const gaze_node = gaze_ref.current;
     const brow_motion = brow_motion_ref.current;
 
+    const parts = props.parts;
+    const drawn = parts !== null;
+
     if (
-      mouth === null ||
-      eye_left === null ||
-      eye_right === null ||
       gaze_node === null ||
-      brow_motion === null
+      brow_motion === null ||
+      svg_ref.current === null ||
+      (!drawn && (mouth === null || eye_left === null || eye_right === null))
     ) {
       throw new Error("face nodes were not mounted");
     }
+
+    const part_nodes = new Map(
+      Array.from(svg_ref.current.querySelectorAll("[data-part]")).map(
+        (node) => [node.getAttribute("data-part") ?? "", node] as const,
+      ),
+    );
 
     // Anything but rest keeps the loop running: listening, thinking and
     // talking are short and interactive, and speech starts or ends only through
@@ -312,6 +388,44 @@ export function face_view(props: face_view_props) {
       wake_timer = window.setTimeout(wake, Math.max(due_ms - performance.now(), 0) + wake_margin_ms);
     };
 
+    // The built-in mouth: springs toward the viseme (or mood) shape and writes
+    // the path. Returns whether it wrote.
+    const step_mouth_path = (
+      speaking: speech_track | null,
+      lip_time: number,
+      level: number,
+      delta: number,
+    ): boolean => {
+      const target =
+        speaking !== null
+          ? speaking_shape(speaking, lip_time, level, cursor_ref)
+          : mood_shapes[props.mood];
+
+      spring_step(open_ref.current, target.open, omega_open, delta);
+      width_ref.current = exp_approach(width_ref.current, target.half_width, tau_width, delta);
+      round_ref.current = exp_approach(round_ref.current, target.round, tau_round, delta);
+      corner_ref.current = exp_approach(corner_ref.current, target.corner, tau_corner, delta);
+
+      const next_mouth_d = mouth_path({
+        half_width: width_ref.current,
+        open: Math.max(open_ref.current.value, 0),
+        round: round_ref.current,
+        corner: corner_ref.current,
+      });
+
+      // Coordinates are quantised to 0.1 units, so once the smoothing settles
+      // the string stops changing and DOM writes drop to zero.
+      if (next_mouth_d === last_mouth_d_ref.current) {
+        return false;
+      }
+
+      // Mounted whenever there is no drawn face (checked above).
+      mouth?.setAttribute("d", next_mouth_d);
+      last_mouth_d_ref.current = next_mouth_d;
+
+      return true;
+    };
+
     const step = (now_ms: number) => {
       const track = props.speech_track_ref.current;
       const { playing, time: current_time } = props.read_playback();
@@ -341,39 +455,16 @@ export function face_view(props: face_view_props) {
               1,
             )
           : 0;
-      const target =
-        playing && track !== null
-          ? speaking_shape(track, lip_time, level, cursor_ref)
-          : mood_shapes[props.mood];
+      if (drawn) {
+        const next_part =
+          playing && track !== null
+            ? speaking_part(track, lip_time, level, cursor_ref)
+            : mood_parts[props.mood];
 
-      spring_step(open_ref.current, target.open, omega_open, delta);
-      width_ref.current = exp_approach(
-        width_ref.current,
-        target.half_width,
-        tau_width,
-        delta,
-      );
-      round_ref.current = exp_approach(round_ref.current, target.round, tau_round, delta);
-      corner_ref.current = exp_approach(
-        corner_ref.current,
-        target.corner,
-        tau_corner,
-        delta,
-      );
-
-      const next_mouth_d = mouth_path({
-        half_width: width_ref.current,
-        open: Math.max(open_ref.current.value, 0),
-        round: round_ref.current,
-        corner: corner_ref.current,
-      });
-
-      // Coordinates are quantised to 0.1 units, so once the smoothing settles
-      // the string stops changing and DOM writes drop to zero.
-      if (next_mouth_d !== last_mouth_d_ref.current) {
-        mouth.setAttribute("d", next_mouth_d);
-        last_mouth_d_ref.current = next_mouth_d;
-        wrote = true;
+        wrote = swap_part(part_nodes, shown_mouth_part_ref.current, next_part) || wrote;
+        shown_mouth_part_ref.current = next_part;
+      } else {
+        wrote = step_mouth_path(playing && track !== null ? track : null, lip_time, level, delta) || wrote;
       }
 
       const lines = lines_ref.current;
@@ -450,16 +541,24 @@ export function face_view(props: face_view_props) {
           blink_elapsed >= blink.duration_ms
             ? 1
             : 1 - Math.sin(Math.PI * (blink_elapsed / blink.duration_ms));
-        const eye_ry = (
-          eye_ry_closed +
-          (eye_ry_open - eye_ry_closed) * openness
-        ).toFixed(1);
+        if (drawn) {
+          const next_part = eye_part(parts, openness);
 
-        if (eye_ry !== last_eye_ry_ref.current) {
-          eye_left.setAttribute("ry", eye_ry);
-          eye_right.setAttribute("ry", eye_ry);
-          last_eye_ry_ref.current = eye_ry;
-          wrote = true;
+          wrote = swap_part(part_nodes, shown_eye_part_ref.current, next_part) || wrote;
+          shown_eye_part_ref.current = next_part;
+        } else {
+          const eye_ry = (
+            eye_ry_closed +
+            (eye_ry_open - eye_ry_closed) * openness
+          ).toFixed(1);
+
+          if (eye_ry !== last_eye_ry_ref.current) {
+            // Mounted whenever there is no drawn face (checked above).
+            eye_left?.setAttribute("ry", eye_ry);
+            eye_right?.setAttribute("ry", eye_ry);
+            last_eye_ry_ref.current = eye_ry;
+            wrote = true;
+          }
         }
 
         if (props.mood === "idle" && now_ms >= gaze.next_ms) {
@@ -519,7 +618,7 @@ export function face_view(props: face_view_props) {
     // mount, making the flicker look intermittent rather than fixed. Rebuilding
     // is free - it already happens on every mood change, and all interpolation
     // state lives in refs.
-  }, [props.mood, props.speech_pending, props.read_playback, props.speech_track_ref]);
+  }, [props.parts, props.mood, props.speech_pending, props.read_playback, props.speech_track_ref]);
 
   // Drift lives outside the loop: a CSS transition on the <svg> element, so
   // the compositor draws the in-between frames and JS wakes once per move.
@@ -577,15 +676,35 @@ export function face_view(props: face_view_props) {
           aria-hidden="true"
         >
           <circle className="face_ring" cx={200} cy={205} r={122} />
-          <circle className="face_cheek" cx={104} cy={232} r={22} />
-          <circle className="face_cheek" cx={296} cy={232} r={22} />
+          {/* A drawn face brings its own cheeks (and anything else that never
+              moves) in its base. */}
+          {props.parts === null ? (
+            <>
+              <circle className="face_cheek" cx={104} cy={232} r={22} />
+              <circle className="face_cheek" cx={296} cy={232} r={22} />
+            </>
+          ) : (
+            "base" in props.parts.parts && part_image(props.parts.parts.base, false, "face_base")
+          )}
           {/* Two nested groups: CSS owns the outer transform (mood), JS owns
               the inner one. A CSS transform on a node silently defeats the SVG
-              transform attribute, so they must never be the same element. */}
+              transform attribute, so they must never be the same element.
+              A drawn face without brows has none: the child chose not to. */}
           <g className="face_brows">
             <g ref={brow_motion_ref} transform={rest_brow_transform}>
-              <path className="face_ink face_brow_left" d="M 112 116 L 164 110" />
-              <path className="face_ink face_brow_right" d="M 236 110 L 288 116" />
+              {props.parts === null ? (
+                <>
+                  <path className="face_ink face_brow_left" d="M 112 116 L 164 110" />
+                  <path className="face_ink face_brow_right" d="M 236 110 L 288 116" />
+                </>
+              ) : (
+                <>
+                  {"brows_left" in props.parts.parts &&
+                    part_image(props.parts.parts.brows_left, false, "face_brow_left")}
+                  {"brows_right" in props.parts.parts &&
+                    part_image(props.parts.parts.brows_right, false, "face_brow_right")}
+                </>
+              )}
             </g>
           </g>
           {/* ry is JS-owned for blinking, so "wide eyes" while listening comes
@@ -593,25 +712,41 @@ export function face_view(props: face_view_props) {
               JS-owned inner group, split off for the same reason as the brows. */}
           <g className="face_eyes">
             <g ref={gaze_ref} transform={rest_gaze_transform}>
-              <ellipse
-                ref={eye_left_ref}
-                className="face_ink"
-                cx={138}
-                cy={168}
-                rx={23}
-                ry={eye_ry_open}
-              />
-              <ellipse
-                ref={eye_right_ref}
-                className="face_ink"
-                cx={262}
-                cy={168}
-                rx={23}
-                ry={eye_ry_open}
-              />
+              {props.parts === null ? (
+                <>
+                  <ellipse
+                    ref={eye_left_ref}
+                    className="face_ink"
+                    cx={138}
+                    cy={168}
+                    rx={23}
+                    ry={eye_ry_open}
+                  />
+                  <ellipse
+                    ref={eye_right_ref}
+                    className="face_ink"
+                    cx={262}
+                    cy={168}
+                    rx={23}
+                    ry={eye_ry_open}
+                  />
+                </>
+              ) : (
+                parts_with_prefix(props.parts, "eyes_").map((found) =>
+                  part_image(found, found.key !== "eyes_open", "face_eye_part"),
+                )
+              )}
             </g>
           </g>
-          <path ref={mouth_ref} className="face_ink face_mouth" d={rest_mouth_d} />
+          {props.parts === null ? (
+            <path ref={mouth_ref} className="face_ink face_mouth" d={rest_mouth_d} />
+          ) : (
+            <g className="face_mouth_parts">
+              {parts_with_prefix(props.parts, "mouth_").map((found) =>
+                part_image(found, true, "face_mouth_part"),
+              )}
+            </g>
+          )}
         </svg>
       </button>
 

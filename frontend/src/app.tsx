@@ -9,6 +9,7 @@ import {
 import { Mic, Square, Volume2, VolumeX } from "lucide-react";
 
 import { face_view } from "./face_view";
+import type { face_parts } from "./face_parts";
 import { pick_mood } from "./face_shapes";
 import {
   api_base_url,
@@ -233,7 +234,12 @@ function make_silent_wav_url(): string {
   return URL.createObjectURL(new Blob([buffer], { type: "audio/wav" }));
 }
 
-export function app_shell() {
+export type app_shell_props = {
+  // The child's drawn face, or null for the built-in one (face_parts.ts).
+  face_parts: face_parts | null;
+};
+
+export function app_shell(props: app_shell_props) {
   const media_stream_ref = useRef<MediaStream | undefined>(undefined);
   const media_recorder_ref = useRef<MediaRecorder | undefined>(undefined);
   const audio_chunks_ref = useRef<Blob[]>([]);
@@ -702,6 +708,7 @@ export function app_shell() {
     <main className={layout === "console" ? "app_shell" : "face_root"}>
       {layout !== "console" ? (
         createElement(face_view, {
+          parts: props.face_parts,
           mood,
           status_label,
           read_playback,

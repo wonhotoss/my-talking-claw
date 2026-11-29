@@ -63,6 +63,9 @@ playback_gain_db="${AUDIO_PLAYBACK_GAIN_DB:--12}"
 # PortAudio's default output here is the bcm2835 headphone jack; name the ReSpeaker on both sides.
 audio_device="${AUDIO_DEVICE:-ReSpeaker}"
 audio_dump_dir="${AUDIO_DUMP_DIR:-$HOME/claw-recordings}"
+# The child's drawn face (scripts/face-sheet/README.md): local assets like the voice recordings,
+# not in git. Without the folder the kiosk draws its built-in face.
+face_dir="${FACE_DIR:-$HOME/claw-data/face}"
 # The wake word is the brain's name (2026-11-13): one word, changed only by the administrator,
 # together with the name in the brain home's persona.md.
 wake_word_model="${WAKE_WORD_MODEL:-alexa}"
@@ -159,7 +162,7 @@ uv run uvicorn app.server:app --host 127.0.0.1 --port $gateway_port" C-m
 tmux new-window -t "$session" -n backend -c "$repo/backend"
 tmux send-keys -t "$session:backend" \
   "AGENT_GATEWAY_URL=http://127.0.0.1:$gateway_port AGENT_PAIRING_CODE=000000 PUSH_TOKEN=$push_token \
-uv run uvicorn app.server:app --host 0.0.0.0 --port 8000" C-m
+$([ -d "$face_dir" ] && echo "FACE_DIR=$face_dir ")uv run uvicorn app.server:app --host 0.0.0.0 --port 8000" C-m
 
 tmux new-window -t "$session" -n frontend -c "$repo/frontend"
 tmux send-keys -t "$session:frontend" "npm run dev" C-m

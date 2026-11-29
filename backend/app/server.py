@@ -1,10 +1,12 @@
 import asyncio
 import os
 from collections.abc import AsyncIterator
+from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import StreamingResponse
+from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
 from app import events
@@ -15,6 +17,12 @@ from app.turns import bus, new_turn_id, runner
 heartbeat_seconds = 15.0
 
 push_token = os.environ.get("PUSH_TOKEN", "")
+
+# The child's drawn face parts (scripts/face-sheet: PNGs + parts.json). Like
+# the family's voice recordings they are local assets, not in git - on the Pi
+# in ~/claw-data/face, handed over by rpi-up.sh. Unset means no drawn face:
+# /api/face/* is 404 and the frontend draws its built-in face.
+face_dir = os.environ.get("FACE_DIR", "")
 
 
 class turn_request(BaseModel):
@@ -61,6 +69,22 @@ app.add_middleware(
 @app.get("/health", response_model=health_response)
 def get_health() -> health_response:
     return health_response(status="ok")
+
+
+def mount_face(target: FastAPI, directory: Path) -> None:
+    """Serve a drawn face set at /api/face (under /api so the vite proxy already forwards it).
+
+    A directory without its parts.json is a broken copy, not "no face": fail at
+    startup rather than quietly falling back to the built-in face.
+    """
+    if not (directory / "parts.json").is_file():
+        raise FileNotFoundError(f"FACE_DIR={directory} has no parts.json (scripts/face-sheet/README.md)")
+
+    target.mount("/api/face", StaticFiles(directory=directory), name="face")
+
+
+if face_dir != "":
+    mount_face(app, Path(face_dir))
 
 
 def replay_for(last_event_id: str | None) -> list[tuple[int, events.stream_event]] | None:
