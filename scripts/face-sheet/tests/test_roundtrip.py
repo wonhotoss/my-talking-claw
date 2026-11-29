@@ -136,6 +136,127 @@ def test_ink_keeps_its_colour_and_paper_turns_clear(example_parts) -> None:
     assert np.abs(image[solid][:, :3].mean(axis=0) - ink_bgr).max() < 25
 
 
+def test_a_bowed_cell_border_is_not_taken_for_drawing() -> None:
+    """The first real photos bent the printed border into the cut: one side on
+    page 1, two sides joined at a corner (an L) on page 2."""
+    import cv2
+
+    rect = layout.mm_rect(10, 10, 80, 60)
+    page = np.full((extract.page_pixels(100), extract.page_pixels(100), 3), 235, dtype=np.uint8)
+    paper = np.full(page.shape, 235.0)
+    right = extract.page_pixels(rect.right - 1)
+    bottom = extract.page_pixels(rect.bottom - 1)
+    cv2.line(page, (right, extract.page_pixels(rect.top)), (right, bottom), (90, 90, 90), 4)
+    cv2.line(page, (extract.page_pixels(rect.left), bottom), (right, bottom), (90, 90, 90), 4)
+    # A drawing that reaches the edge stays.
+    cv2.circle(page, (extract.page_pixels(rect.left + 6), extract.page_pixels(40)), extract.page_pixels(8), (40, 40, 200), -1)
+
+    _, alpha = extract.ink_layers(page, paper, rect)
+    band = extract.page_pixels(2)
+
+    assert alpha[:, -band:].max() == 0
+    assert alpha[-band:, :].max() == 0
+    assert alpha[:, : extract.page_pixels(4)].max() == 1
+
+
+def test_colored_in_eyes_keep_only_their_outline(example_parts) -> None:
+    _, image = example_parts["eyes_open"]
+    found = example_parts["eyes_open"][0].box
+    center = current_face.eye_centers[0]
+    x = round((center.x - found.left) * extract.pixels_per_unit)
+    y = round((center.y - found.top) * extract.pixels_per_unit)
+
+    assert image[y, x, 3] == 0
+    assert (image[..., 3] == 255).any()
+
+
+def faint_fill_page(tint_bgr: tuple[int, int, int]) -> tuple[np.ndarray, np.ndarray, layout.mm_rect]:
+    """A pencil ring around a lightly colored-in inside, on a lightly noisy paper."""
+    import cv2
+
+    rect = layout.mm_rect(10, 10, 60, 50)
+    random = np.random.default_rng(3)
+    page = np.full((extract.page_pixels(80), extract.page_pixels(80), 3), 235.0)
+    page += random.normal(0, 4, page.shape)
+    center = (extract.page_pixels(40), extract.page_pixels(35))
+    axes = (extract.page_pixels(15), extract.page_pixels(10))
+    inside = np.zeros(page.shape[:2], np.uint8)
+    cv2.ellipse(inside, center, axes, 0, 0, 360, 1, -1)
+    page[inside == 1] = page[inside == 1] * np.array(tint_bgr) / 235
+    cv2.ellipse(page, center, axes, 0, 0, 360, (70, 70, 70), 8)
+
+    return np.clip(page, 0, 255).astype(np.uint8), np.full(page.shape, 235.0), rect
+
+
+def test_a_lightly_colored_in_mouth_is_filled_with_its_tint() -> None:
+    # Light pink pencil: green loses ~7%, red and blue ~5%, no pixel past the ink threshold.
+    page, paper, rect = faint_fill_page((224, 218, 223))
+    color, alpha = extract.ink_layers(page, paper, rect)
+    y, x = extract.page_pixels(35 - rect.top), extract.page_pixels(40 - rect.left)
+
+    assert alpha[y, x] == pytest.approx(1, abs=0.01)
+    # Pink: green is the channel it absorbs most, so it stays lowest.
+    assert color[y, x, 1] < color[y, x, 0] and color[y, x, 1] < color[y, x, 2]
+
+
+def test_an_empty_ring_stays_hollow() -> None:
+    page, paper, rect = faint_fill_page((235, 235, 235))
+    _, alpha = extract.ink_layers(page, paper, rect)
+    y, x = extract.page_pixels(35 - rect.top), extract.page_pixels(40 - rect.left)
+
+    assert alpha[y, x] == 0
+
+
+def test_a_patchily_colored_in_strawberry_is_filled_by_colour_group() -> None:
+    """The first set's hairpin: a black outline open at the top where green
+    leaves sit, the body hatched in light pink with paper showing through,
+    dark brown seeds of nearly the body's hue."""
+    import cv2
+
+    rect = layout.mm_rect(10, 10, 60, 50)
+    random = np.random.default_rng(5)
+    page = np.full((extract.page_pixels(80), extract.page_pixels(80), 3), 235.0)
+    center = (extract.page_pixels(40), extract.page_pixels(38))
+    axes = (extract.page_pixels(9), extract.page_pixels(12))
+    body = np.zeros(page.shape[:2], np.uint8)
+    cv2.ellipse(body, center, axes, 0, 0, 360, 1, -1)
+    hatched = (body == 1) & (random.random(body.shape) < 0.55)
+    page[hatched] = (175, 140, 215)
+    seed = (extract.page_pixels(37), extract.page_pixels(40))
+    cv2.circle(page, seed, extract.page_pixels(1.2), (40, 75, 120), -1)
+    # The outline runs round the bottom only; the leaves close the top.
+    cv2.ellipse(page, center, axes, 0, -10, 190, (70, 70, 70), 7)
+    leaves = np.array([[29, 37], [51, 37], [47, 24], [40, 30], [33, 24]]) * extract.pixels_per_mm
+    cv2.fillPoly(page, [leaves.astype(np.int32)], (70, 190, 120))
+    page = np.clip(page + random.normal(0, 3, page.shape), 0, 255).astype(np.uint8)
+
+    color, alpha = extract.ink_layers(page, np.full(page.shape, 235.0), rect)
+
+    def at(x_mm: float, y_mm: float) -> np.ndarray:
+        return color[extract.page_pixels(y_mm - rect.top), extract.page_pixels(x_mm - rect.left)]
+
+    inside_body = (body == 1)[extract.page_pixels(rect.top) : extract.page_pixels(rect.bottom), extract.page_pixels(rect.left) : extract.page_pixels(rect.right)]
+    body_alpha = alpha[cv2.erode(inside_body.astype(np.uint8), np.ones((15, 15), np.uint8)) == 1]
+    pink, seed_color, leaf = at(44, 44), at(37, 40), at(40, 33)
+
+    # Solid where the pencil left paper showing, and one colour throughout.
+    assert body_alpha.min() > 0.99
+    assert np.abs(at(36, 46) - pink).max() < 0.02
+    # Pink-red body: red channel highest. Seeds darker than the body. Leaves green.
+    assert pink[2] > pink[1] and pink[2] > pink[0]
+    assert seed_color.max() < pink.max() - 0.2
+    assert leaf[1] > leaf[2] and leaf[1] > leaf[0]
+
+
+def test_a_shift_moves_only_the_parts_it_names() -> None:
+    mouth = extract.part("mouth_a", "mouth_a.png", layout.face_box(180, 250, 40, 30))
+    eyes = extract.part("eyes_open", "eyes_open.png", layout.face_box(150, 140, 100, 30))
+    up = [extract.parse_shift("mouth_:0,-20")]
+
+    assert extract.shifted(mouth, up).box == layout.face_box(180, 230, 40, 30)
+    assert extract.shifted(eyes, up).box == eyes.box
+
+
 def bgr_hue(color: np.ndarray) -> float:
     import cv2
 

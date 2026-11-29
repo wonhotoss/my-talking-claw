@@ -1,6 +1,6 @@
 """Cut the drawn parts out of photos of the sheets.
 
-    uv run python -m sheet.extract photo1.jpg photo2.jpg ... --out parts/
+    uv run python -m sheet.extract photo1.jpg photo2.jpg ... --out parts/ [--shift mouth_:0,-20]
 
 Each photo may show any page (or several) in any order and at an angle; the
 corner markers say which page it is and how to flatten it. A later photo of
@@ -11,9 +11,10 @@ on the face, and preview.png - the parts assembled into a few faces - to check
 the result at a glance.
 """
 
+import argparse
 import json
 import sys
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import cv2
@@ -39,6 +40,10 @@ ink_high = 0.30
 min_ink_mm2 = 12.0
 # Ink blobs smaller than this are dust, not drawing.
 min_blob_mm2 = 0.8
+# See is_border_fragment.
+border_fragment_band_mm = 2.5
+border_fragment_share = 0.9
+border_fragment_long_mm = 10.0
 # Paper samples for the lighting model: a grid over the parts of the page
 # where nothing is printed and nothing should be drawn.
 paper_sample_step_mm = 4.0
@@ -55,6 +60,61 @@ glow_bgr = np.array(current_face.ink_rgb[::-1])
 glow_chroma_low = 0.08
 glow_chroma_high = 0.25
 glow_min_value = 0.85
+
+# Colour inside a closed outline - a child coloring in a shape drawn in black
+# or grey. Colored pencil goes on patchy: part of it clears the ink threshold
+# and part does not, so pixel by pixel the inside comes out mottled with holes
+# (2026-11-29, the strawberry hairpin of the first set), or - when it is very
+# light - not at all (the mouths: ~0.04-0.09 against paper noise up to
+# ~0.07). Over the whole enclosed area either is plain, so each enclosed area
+# is judged as one:
+#   - at least fill_min_coverage of it covered in coloured ink: the ink's hues
+#     are grouped (a strawberry: pink body, green leaves, orange seeds), each
+#     group becomes one solid colour, and every pixel of the area takes the
+#     colour of the group of the coloured ink nearest to it.
+#   - else, tinted at least fill_min_strength more than the cell's bare paper:
+#     filled solid with that tint, strengthened.
+#   - else it stays hollow.
+# Only colourless ink encloses: a shape drawn in colour has no outline to
+# fill inside. Smaller holes than the minimum are the gaps of a scribble.
+fill_min_hole_mm2 = 30.0
+fill_min_coverage = 0.15
+fill_min_strength = 0.03
+# Chroma (of the ink as seen, before glow) from which ink counts as coloured.
+fill_coloured_chroma = 0.12
+# Hue groups: peaks of the ink's hue histogram at least this far apart
+# (degrees), each holding at least this share of the area's coloured ink. The
+# strawberry's peaks: leaves ~70, seeds ~20, body ~310.
+fill_peak_spacing = 30.0
+fill_min_group_share = 0.08
+# Within a hue group, ink this much darker (HSV value, of the ink as seen)
+# than the group's median is a detail of its own - the strawberry's
+# orange-brown seeds share their hue with its reddish pencil, but not its
+# lightness. A detail group needs at least this much ink.
+fill_detail_darker = 0.2
+fill_min_detail_mm2 = 1.0
+# How the groups' solid colours are chosen: the ink's own hue, at least this
+# saturated (colored pencil is pale; pale reads washed out on the dark
+# screen), at glow brightness - except detail groups, which stay this much
+# darker so seeds still show on the body they were drawn on.
+fill_min_saturation = 0.45
+fill_detail_value = 0.55
+# Coloured ink as faint as this still says which colour the area around it
+# is, though it is too faint to count toward coverage.
+fill_guide_alpha = 0.12
+# Specks of one group inside another smaller than about this (px) are pencil
+# grain, not drawing; a majority filter of this size removes them.
+fill_speckle_px = 9
+# Strength of the strengthened faint tint: its most absorbed channel drops by this.
+fill_saturation = 0.55
+# A pencil outline rarely closes perfectly; gaps up to this are bridged.
+fill_gap_close_px = 7
+
+# Cells whose solid shapes keep only their outline, the inside left to the
+# dark screen (user, 2026-11-29: a solidly colored-in eye read as a glowing
+# blob). Outline thickness on paper.
+outline_prefixes = ("eyes_",)
+outline_width_mm = 1.5
 
 
 @dataclass(frozen=True)
@@ -224,7 +284,16 @@ def ink_layers(page: np.ndarray, paper: np.ndarray, rect: mm_rect) -> tuple[np.n
     solid = (alpha > 0.5).astype(np.uint8)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
     min_blob_px = min_blob_mm2 * pixels_per_mm**2
-    kept_labels = np.array([0] + [stats[label, cv2.CC_STAT_AREA] >= min_blob_px for label in range(1, count)], dtype=bool)
+    in_edge_band = np.bincount(labels[edge_band(solid.shape)], minlength=count)
+    kept_labels = np.array(
+        [False]
+        + [
+            stats[label, cv2.CC_STAT_AREA] >= min_blob_px
+            and not is_border_fragment(stats[label], in_edge_band[label])
+            for label in range(1, count)
+        ],
+        dtype=bool,
+    )
     kept = cv2.dilate(kept_labels[labels].astype(np.uint8), np.ones((5, 5), np.uint8))
     alpha = alpha * kept
 
@@ -234,7 +303,215 @@ def ink_layers(page: np.ndarray, paper: np.ndarray, rect: mm_rect) -> tuple[np.n
     safe_alpha = np.maximum(alpha, 1e-3)[..., None]
     color = np.clip((seen - (1 - alpha[..., None])) / safe_alpha, 0, 1)
 
-    return glow(color), alpha
+    return fill_enclosed(seen, color, glow(color), alpha)
+
+
+def chroma_of(color: np.ndarray) -> np.ndarray:
+    return color.max(axis=-1) - color.min(axis=-1)
+
+
+def hue_of(color: np.ndarray) -> np.ndarray:
+    """Hue in degrees of BGR 0..1 colours, any leading shape."""
+    flat = color.reshape(-1, 1, 3).astype(np.float32)
+
+    return cv2.cvtColor(flat, cv2.COLOR_BGR2HSV)[:, 0, 0].reshape(color.shape[:-1]).astype(np.float64)
+
+
+def hue_distance(hue: np.ndarray, to: float) -> np.ndarray:
+    difference = np.abs(hue - to) % 360
+
+    return np.minimum(difference, 360 - difference)
+
+
+def hue_peaks(hue: np.ndarray) -> list[float]:
+    """Peaks of a circular hue histogram (10-degree bins, smoothed over neighbours), strongest first."""
+    counts, _ = np.histogram(hue, bins=36, range=(0, 360))
+    smoothed = (counts + np.roll(counts, 1) + np.roll(counts, -1)).astype(float)
+    centres = np.arange(36) * 10.0 + 5
+    peaks: list[float] = []
+
+    while smoothed.max() >= fill_min_group_share * hue.size:
+        peak = float(centres[np.argmax(smoothed)])
+        peaks.append(peak)
+        smoothed[hue_distance(centres, peak) <= fill_peak_spacing] = 0
+
+    return peaks
+
+
+def fill_enclosed(
+    seen: np.ndarray,
+    ink: np.ndarray,
+    color: np.ndarray,
+    alpha: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Fill each area a colourless line bounds, as the child colored it in (see fill_min_coverage).
+
+    The areas are the drawing with everything its ink encloses, cut apart by
+    the colourless lines. That is wider than "inside a closed black outline":
+    a strawberry whose top edge is its green leaves is still one area.
+    ink is the ink's own colour as seen, color the same after glow.
+    """
+    solid = (alpha > 0.5).astype(np.uint8)
+    outline = solid & (chroma_of(ink) < fill_coloured_chroma)
+    bridge = np.ones((fill_gap_close_px, fill_gap_close_px), np.uint8)
+    drawn = filled_in(cv2.morphologyEx(solid, cv2.MORPH_CLOSE, bridge))
+    count, labels, stats, _ = cv2.connectedComponentsWithStats(drawn & (1 - outline), connectivity=4)
+    strength = 1 - seen.min(axis=2)
+    paper_strength = float(np.median(strength[drawn == 0]))
+    coloured = (alpha > 0.3) & (chroma_of(ink) >= fill_coloured_chroma)
+    guides = (alpha > fill_guide_alpha) & (chroma_of(ink) >= fill_coloured_chroma)
+    # The ink's own hue: glow's blend toward mint would add a false hue to
+    # every weakly coloured pixel.
+    hue = hue_of(ink)
+    value = ink.max(axis=2)
+    nearest = nearest_pixel(guides)
+    # The rim of an area is soft pencil edge; judge a faint tint from inside.
+    interiors = cv2.erode(drawn & (1 - outline), np.ones((9, 9), np.uint8)) == 1
+
+    for label in range(1, count):
+        if stats[label, cv2.CC_STAT_AREA] < fill_min_hole_mm2 * pixels_per_mm**2:
+            continue
+
+        region = labels == label
+        colored_in = region & coloured
+
+        if colored_in.sum() >= fill_min_coverage * region.sum():
+            peaks = hue_peaks(hue[colored_in])
+            group = np.argmin(np.stack([hue_distance(hue, peak) for peak in peaks]), axis=0).astype(np.uint8)
+            group = with_dark_details(group, value, colored_in, region & guides)
+            fills = np.array(
+                [
+                    solid_color(
+                        np.median(ink[colored_in & (group == index)], axis=0),
+                        glow_min_value if index < len(peaks) else fill_detail_value,
+                    )
+                    for index in range(group.max() + 1)
+                ]
+            )
+            # Each pixel follows the coloured ink nearest to it, so the gaps
+            # between pencil strokes take the colour of the strokes around them.
+            followed = cv2.medianBlur(group[nearest], fill_speckle_px)
+            target = fills[followed]
+            keep = np.zeros(region.shape, dtype=bool)
+        else:
+            interior = region & interiors
+
+            if not interior.any():
+                continue
+
+            absorbed = 1 - seen[interior].mean(axis=0)
+
+            if absorbed.max() - paper_strength < fill_min_strength:
+                continue
+
+            target = np.broadcast_to(tint_of(absorbed), color.shape)
+            # Strong ink inside a lightly colored area is a detail drawn on it.
+            keep = alpha > 0.5
+
+        # The area's edge is softened, but never laid over the outline.
+        cover = cv2.GaussianBlur(region.astype(np.float64), (5, 5), 0) * ~keep * (1 - outline)
+        color = color * (1 - cover[..., None]) + target * cover[..., None]
+        alpha = np.maximum(alpha, cover)
+
+    return color, alpha
+
+
+def with_dark_details(group: np.ndarray, value: np.ndarray, colored_in: np.ndarray, guides: np.ndarray) -> np.ndarray:
+    """Split each hue group's much darker ink off as a group of its own (see fill_detail_darker)."""
+    count = int(group.max()) + 1
+    min_px = fill_min_detail_mm2 * pixels_per_mm**2
+    split = group.copy()
+
+    for index in range(count):
+        members = colored_in & (group == index)
+        darker = guides & (group == index) & (value < np.median(value[members]) - fill_detail_darker)
+
+        if (darker & colored_in).sum() >= min_px:
+            split[darker] = split.max() + 1
+
+    return split
+
+
+def filled_in(mask: np.ndarray) -> np.ndarray:
+    """mask with every hole in it filled."""
+    # A one-pixel frame of paper, so the flood reaches everything outside.
+    outside = cv2.copyMakeBorder(mask, 1, 1, 1, 1, cv2.BORDER_CONSTANT, value=0)
+    cv2.floodFill(outside, None, (0, 0), 1)
+
+    return (mask | (outside[1:-1, 1:-1] == 0)).astype(np.uint8)
+
+
+def nearest_pixel(mask: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """For every pixel, the (rows, columns) index of the nearest True pixel of mask."""
+    if not mask.any():
+        return np.zeros(mask.shape, dtype=int), np.zeros(mask.shape, dtype=int)
+
+    # Labels number the zero pixels of the source in raster order, from 1.
+    _, labels = cv2.distanceTransformWithLabels(
+        (~mask).astype(np.uint8), cv2.DIST_L2, 5, labelType=cv2.DIST_LABEL_PIXEL
+    )
+    points = np.argwhere(mask)
+    chosen = points[labels - 1]
+
+    return chosen[..., 0], chosen[..., 1]
+
+
+def solid_color(color: np.ndarray, value: float) -> np.ndarray:
+    """One fill colour from colored-pencil ink: its hue, saturation at least fill_min_saturation, at value."""
+    hsv = cv2.cvtColor(color.reshape(1, 1, 3).astype(np.float32), cv2.COLOR_BGR2HSV)
+    hsv[..., 1] = np.maximum(hsv[..., 1], fill_min_saturation)
+    hsv[..., 2] = value
+
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR).reshape(3).astype(np.float64)
+
+
+def tint_of(absorbed: np.ndarray) -> np.ndarray:
+    """A faint average colour (as what each channel lost), made into a solid one that glows."""
+    spread = absorbed.max() - absorbed.min()
+
+    if spread < 0.01:
+        return glow_bgr
+
+    strengthened = 1 - (absorbed - absorbed.min()) / spread * fill_saturation
+    hsv = cv2.cvtColor(strengthened.reshape(1, 1, 3).astype(np.float32), cv2.COLOR_BGR2HSV)
+    hsv[..., 2] = glow_min_value
+
+    return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR).reshape(3).astype(np.float64)
+
+
+def outlined(alpha: np.ndarray) -> np.ndarray:
+    """Only the outer band of each solid shape; its inside becomes transparent."""
+    width_px = round(outline_width_mm * pixels_per_mm)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * width_px + 1, 2 * width_px + 1))
+    inside = cv2.erode((alpha > 0.5).astype(np.uint8), kernel)
+    soft_inside = cv2.GaussianBlur(inside.astype(np.float64), (5, 5), 0)
+
+    return alpha * (1 - soft_inside)
+
+
+def edge_band(shape: tuple[int, ...]) -> np.ndarray:
+    """True within border_fragment_band_mm of the cut's edge."""
+    band_px = round(border_fragment_band_mm * pixels_per_mm)
+    band = np.ones(shape, dtype=bool)
+    band[band_px:-band_px, band_px:-band_px] = False
+
+    return band
+
+
+def is_border_fragment(stat: np.ndarray, pixels_in_edge_band: int) -> bool:
+    """A piece of the printed cell border that bowed into the cut.
+
+    A phone lens and a sheet that is not quite flat bend a cell's border by a
+    millimetre or two (2026-11-29, the first real photos: page 1's big cell,
+    page 2's eye cells), more than the cut inset allows for. Such a piece -
+    one side, or two sides joined at a corner - lies almost wholly in a thin
+    band along the cut's edge and runs long; a child's drawing that reaches
+    the edge still has most of itself inside.
+    """
+    width, height, area = (int(value) for value in stat[2:5])
+    long_px = border_fragment_long_mm * pixels_per_mm
+
+    return max(width, height) >= long_px and pixels_in_edge_band >= border_fragment_share * area
 
 
 def glow(color: np.ndarray) -> np.ndarray:
@@ -275,7 +552,8 @@ def trimmed_part(key: str, color: np.ndarray, alpha: np.ndarray, area: face_box)
 
 def extract_cell(page: np.ndarray, paper: np.ndarray, placed: placed_cell) -> list[tuple[part, np.ndarray]]:
     rect = cut_rect(placed)
-    color, alpha = ink_layers(page, paper, rect)
+    color, inked = ink_layers(page, paper, rect)
+    alpha = outlined(inked) if placed.cell.key.startswith(outline_prefixes) else inked
     face_area = placed.cell.face_area
     inset_units = layout.cut_inset_mm / layout.mm_per_unit
     area = face_box(
@@ -385,15 +663,54 @@ def preview(parts: dict[str, tuple[part, np.ndarray]]) -> np.ndarray:
     return np.round(np.hstack([piece for tile in tiles for piece in (tile, gap)][:-1]) * 255).astype(np.uint8)
 
 
-def write_parts(pages: dict[int, list[tuple[part, np.ndarray]]], out_dir: Path) -> dict[str, tuple[part, np.ndarray]]:
+@dataclass(frozen=True)
+class shift:
+    """Move every part whose key starts with prefix, in face units.
+
+    A child draws each part in its own cell, so how the parts sit together is
+    only seen afterwards - the first set had its mouth low (2026-11-29). The
+    shift goes into parts.json with the parts, so the set stays reproducible.
+    """
+
+    prefix: str
+    dx: float
+    dy: float
+
+
+def parse_shift(text: str) -> shift:
+    """'mouth_:0,-20' -> shift('mouth_', 0, -20)."""
+    prefix, _, offset = text.partition(":")
+    dx, dy = (float(value) for value in offset.split(","))
+
+    return shift(prefix, dx, dy)
+
+
+def shifted(found: part, shifts: list[shift]) -> part:
+    dx = sum(move.dx for move in shifts if found.key.startswith(move.prefix))
+    dy = sum(move.dy for move in shifts if found.key.startswith(move.prefix))
+    box = found.box
+
+    return replace(found, box=face_box(box.left + dx, box.top + dy, box.width, box.height))
+
+
+def write_parts(
+    pages: dict[int, list[tuple[part, np.ndarray]]],
+    shifts: list[shift],
+    out_dir: Path,
+) -> dict[str, tuple[part, np.ndarray]]:
     out_dir.mkdir(parents=True, exist_ok=True)
-    parts = {found.key: (found, image) for results in pages.values() for found, image in results}
+    parts = {found.key: (shifted(found, shifts), image) for results in pages.values() for found, image in results}
+    unmatched = [move.prefix for move in shifts if not any(key.startswith(move.prefix) for key in parts)]
+
+    if unmatched:
+        raise ValueError(f"--shift matches no part: {', '.join(unmatched)}")
 
     for found, image in parts.values():
         write_png(out_dir / found.file, image)
 
     manifest = {
         "pixels_per_unit": pixels_per_unit,
+        "shifts": [asdict(move) for move in shifts],
         "parts": {key: asdict(found) for key, (found, _) in sorted(parts.items())},
     }
     (out_dir / "parts.json").write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
@@ -411,13 +728,20 @@ def missing_required(parts: dict[str, tuple[part, np.ndarray]]) -> list[str]:
 
 
 def main(arguments: list[str]) -> None:
-    if len(arguments) < 3 or "--out" not in arguments[:-1] or arguments.index("--out") != len(arguments) - 2:
-        raise SystemExit("usage: python -m sheet.extract <photo> [<photo> ...] --out <dir>")
-
-    photos = [Path(argument) for argument in arguments[:-2]]
-    out_dir = Path(arguments[-1])
-    parts = write_parts(extract_photos(photos), out_dir)
-    print(f"wrote {len(parts)} parts to {out_dir}: {', '.join(sorted(parts))}")
+    parser = argparse.ArgumentParser(prog="python -m sheet.extract")
+    parser.add_argument("photos", nargs="+", type=Path)
+    parser.add_argument("--out", required=True, type=Path)
+    parser.add_argument(
+        "--shift",
+        action="append",
+        default=[],
+        type=parse_shift,
+        metavar="PREFIX:DX,DY",
+        help="move parts whose key starts with PREFIX, in face units (y down); e.g. mouth_:0,-20. Repeatable.",
+    )
+    options = parser.parse_args(arguments)
+    parts = write_parts(extract_photos(options.photos), options.shift, options.out)
+    print(f"wrote {len(parts)} parts to {options.out}: {', '.join(sorted(parts))}")
 
     missing = missing_required(parts)
 
