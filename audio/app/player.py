@@ -12,6 +12,8 @@ from typing import Protocol
 import numpy as np
 import sounddevice as sd
 
+from app.capture import log
+
 # Granularity of the stop check: a barge-in lands within this much audio.
 chunk_samples = 1600
 
@@ -31,17 +33,35 @@ class portaudio_sink:
         self.channels = channels
 
     def play(self, samples: np.ndarray, stop: threading.Event) -> bool:
-        with sd.OutputStream(
-            samplerate=self.sample_rate,
-            channels=self.channels,
-            dtype="int16",
-            device=self.device,
-        ) as stream:
-            for offset in range(0, len(samples), chunk_samples):
-                if stop.is_set():
-                    return False
+        """A device error ends the sentence like an interruption; the next
+        sentence opens a fresh stream.
 
-                chunk = samples[offset : offset + chunk_samples]
-                stream.write(np.repeat(chunk[:, np.newaxis], self.channels, axis=1))
+        2026-11-29 live: the ReSpeaker dropped off USB mid-sentence, the
+        microphone's watchdog re-initialised PortAudio under the open stream,
+        and the PortAudioError killed the speaker thread - every later reply
+        was silent and the face stayed "speaking" until the loop restarted."""
+        try:
+            stream = sd.OutputStream(
+                samplerate=self.sample_rate,
+                channels=self.channels,
+                dtype="int16",
+                device=self.device,
+            )
+        # ValueError: no device matches the name - it is off USB right now.
+        except (sd.PortAudioError, ValueError) as error:
+            log(f"speaker unavailable: {error}")
+            return False
+
+        try:
+            with stream:
+                for offset in range(0, len(samples), chunk_samples):
+                    if stop.is_set():
+                        return False
+
+                    chunk = samples[offset : offset + chunk_samples]
+                    stream.write(np.repeat(chunk[:, np.newaxis], self.channels, axis=1))
+        except sd.PortAudioError as error:
+            log(f"playback failed: {error}")
+            return False
 
         return True
