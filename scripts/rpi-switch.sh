@@ -37,6 +37,11 @@ if [ "${CLAW_SWITCH_DETACHED:-}" != 1 ]; then
   exit 0
 fi
 
+# The marker must not outlive this run: the target's tmux server inherits our environment, so the
+# studio would carry it and its "stack" button would skip the clean detach above (2026-11-29 live:
+# the stack came back with the studio's VAD_THRESHOLD=0.3 in the audio loop, and no log).
+unset CLAW_SWITCH_DETACHED
+
 echo "[$(date '+%F %T')] switch to $target"
 
 if [ "$target" = record ]; then
