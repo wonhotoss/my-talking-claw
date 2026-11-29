@@ -15,6 +15,7 @@ from pydantic import BaseModel
 from app import home_history
 from app.claude_agent import agent_line, claude_agent
 from app.scheduler import scheduler
+from app.switcher import device_events, launch_script, switch_timing, switcher
 
 
 # Proposed extension to nullclaw's webhook contract: a client that sends
@@ -51,6 +52,10 @@ brain_kind = os.environ.get("AGENT_BRAIN", "cli")
 # How often the brain's schedule/ directory is checked, in seconds.
 schedule_poll_seconds = float(os.environ.get("SCHEDULE_POLL_SECONDS", "5"))
 
+# The brain's switch requests (switcher.py) run this; it is the recorder session's
+# script, called by its contract: `rpi-switch.sh {record|stack}`.
+switch_script = Path(__file__).resolve().parents[2] / "scripts" / "rpi-switch.sh"
+
 
 def make_agent():
     if brain_kind == "sdk":
@@ -72,22 +77,36 @@ async def lifespan(_: FastAPI):
 
     if brain_kind == "sdk" and push_url != "" and push_token != "":
         home = Path(os.environ["BRAIN_HOME"]).resolve()
+        # The same backend: its event stream tells when the device stopped talking.
+        events_url = str(httpx.URL(push_url).copy_with(path="/api/events"))
 
         async with httpx.AsyncClient() as http:
-            task = asyncio.create_task(
-                scheduler(
-                    home,
-                    push_url,
-                    push_token,
-                    http,
-                    lambda summary: home_history.record_quietly(home, summary, "scheduler"),
-                ).run(schedule_poll_seconds)
-            )
+            tasks = [
+                asyncio.create_task(
+                    scheduler(
+                        home,
+                        push_url,
+                        push_token,
+                        http,
+                        lambda summary: home_history.record_quietly(home, summary, "scheduler"),
+                    ).run(schedule_poll_seconds)
+                ),
+                asyncio.create_task(
+                    switcher(
+                        home,
+                        lambda: device_events(http, events_url),
+                        lambda summary: home_history.record_quietly(home, summary, "host"),
+                        lambda target: launch_script(switch_script, target),
+                        switch_timing(settle_seconds=3.0, limit_seconds=60.0, stale_seconds=120.0),
+                    ).run(schedule_poll_seconds)
+                ),
+            ]
 
             try:
                 yield
             finally:
-                task.cancel()
+                for task in tasks:
+                    task.cancel()
     else:
         yield
 
