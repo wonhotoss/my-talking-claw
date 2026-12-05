@@ -40,14 +40,24 @@ ink_high = 0.30
 min_ink_mm2 = 12.0
 # Ink blobs smaller than this are dust, not drawing.
 min_blob_mm2 = 0.8
-# See is_border_fragment.
-border_fragment_band_mm = 2.5
-border_fragment_share = 0.9
-border_fragment_long_mm = 10.0
+# Printed lines inside a cut (see printed_mask): a phone lens and a sheet not
+# quite flat bend a long printed border into the cut by a millimetre or two
+# (2026-11-29, the first real photos), so the band along the cut's edge is
+# this wide. Ink with at least this share of itself on print is print.
+border_band_mm = 2.5
+printed_share = 0.9
+# The printed lines are under 0.5 mm (5 px) wide; a child's marker or pencil
+# stroke is wider. Within the print bands, ink no thicker than this (px) is print.
+print_thin_px = 7
 # Paper samples for the lighting model: a grid over the parts of the page
 # where nothing is printed and nothing should be drawn.
 paper_sample_step_mm = 4.0
 paper_sample_window_px = 9
+# See paper_model: refits, how much darker (0..255) than the fit a sample is
+# dropped as drawing, and how many must remain.
+paper_fit_passes = 3
+paper_reject_darker = 25
+paper_min_samples = 30
 # Keep clear of printed things (borders, ticks, labels, markers) by this much.
 paper_clearance_mm = 5.0
 
@@ -78,7 +88,13 @@ glow_min_value = 0.85
 # Only colourless ink encloses: a shape drawn in colour has no outline to
 # fill inside. Smaller holes than the minimum are the gaps of a scribble.
 fill_min_hole_mm2 = 30.0
-fill_min_coverage = 0.15
+# Larger areas are not colored-in shapes but the inside of the head outline
+# of a whole-face page (sheet version 2, ~190 cm2): filling that would merge
+# the whole face into one stroke. The biggest mouth is ~12 cm2.
+fill_max_area_mm2 = 2500.0
+# A pupil inside an eye outline covers ~20-30% of it and is a detail, not
+# coloring-in; the first set's patchily colored strawberry was well over half.
+fill_min_coverage = 0.4
 fill_min_strength = 0.03
 # Chroma (of the ink as seen, before glow) from which ink counts as coloured.
 fill_coloured_chroma = 0.12
@@ -115,6 +131,12 @@ fill_gap_close_px = 7
 # blob). Outline thickness on paper.
 outline_prefixes = ("eyes_",)
 outline_width_mm = 1.5
+# How close to the glow ink a pixel's colour is to count as the colourless
+# fill (glow turns black and grey ink into exactly glow_bgr).
+outline_glow_tolerance = 0.08
+# What is left after the outline must be at least this thick to be hollowed
+# (a ring drawn with a thick marker is not a filled blob).
+outline_min_inside_mm = 2.0
 
 
 @dataclass(frozen=True)
@@ -157,10 +179,10 @@ def detect_pages(image: np.ndarray) -> dict[int, np.ndarray]:
     found: dict[int, list[tuple[int, np.ndarray]]] = {}
 
     for marker, quad in zip(ids.flatten().tolist(), corners):
-        page_index, corner = divmod(marker, layout.markers_per_page)
+        on_sheet = layout.page_of_marker(marker)
 
-        if page_index < len(layout.pages):
-            found.setdefault(page_index, []).append((corner, quad.reshape(4, 2)))
+        if on_sheet is not None:
+            found.setdefault(on_sheet[0], []).append((on_sheet[1], quad.reshape(4, 2)))
 
     rects = layout.marker_rects()
 
@@ -205,24 +227,35 @@ def grown(rect: mm_rect, by: float) -> mm_rect:
     return mm_rect(rect.left - by, rect.top - by, rect.width + 2 * by, rect.height + 2 * by)
 
 
-def printed_rects(page_index: int) -> list[mm_rect]:
-    """Everything the renderer prints on a page, and every cell a child draws in."""
-    cells = [placed for placed in layout.placed_cells() if placed.page_index == page_index]
-    tick = layout.tick_length_mm
+def outline_rects(rect: mm_rect, band: float) -> list[mm_rect]:
+    """The four sides of rect's outline, each a band this wide either side of the line."""
+    return [
+        mm_rect(rect.left - band, rect.top - band, rect.width + 2 * band, 2 * band),
+        mm_rect(rect.left - band, rect.bottom - band, rect.width + 2 * band, 2 * band),
+        mm_rect(rect.left - band, rect.top - band, 2 * band, rect.height + 2 * band),
+        mm_rect(rect.right - band, rect.top - band, 2 * band, rect.height + 2 * band),
+    ]
 
+
+def printed_rects() -> list[mm_rect]:
+    """Everything the renderer prints on a page (the same on every page)."""
     return [
         mm_rect(0, 0, layout.page_width_mm, layout.header_bottom_mm),
         mm_rect(0, layout.footer_top_mm, layout.page_width_mm, layout.page_height_mm - layout.footer_top_mm),
         *layout.marker_rects(),
-        # Ticks and their labels stand outside the border; the label sits above.
-        *[grown(placed.rect, tick + 6) for placed in cells],
-        *[placed.label_rect for placed in cells],
+        # The frame's ticks stand outside it, within this band.
+        *outline_rects(layout.frame_rect(), layout.tick_length_mm),
+        *[side for where in layout.part_regions for side in outline_rects(layout.region_rect(where), layout.guide_band_mm)],
     ]
 
 
-def paper_samples(page_index: int) -> list[tuple[float, float]]:
-    """Grid points, in mm, that lie on bare paper."""
-    blocked = [grown(rect, paper_clearance_mm) for rect in printed_rects(page_index)]
+def paper_samples() -> list[tuple[float, float]]:
+    """Grid points, in mm, where nothing is printed: the margins and the face itself.
+
+    Inside the face a child may have drawn anywhere; paper_model drops those
+    samples by colour.
+    """
+    blocked = [grown(rect, paper_clearance_mm) for rect in printed_rects()]
     edge = layout.margin_mm / 2
     xs = np.arange(edge, layout.page_width_mm - edge, paper_sample_step_mm)
     ys = np.arange(edge, layout.page_height_mm - edge, paper_sample_step_mm)
@@ -235,20 +268,17 @@ def paper_samples(page_index: int) -> list[tuple[float, float]]:
     ]
 
 
-def paper_model(page: np.ndarray, page_index: int) -> np.ndarray:
+def paper_model(page: np.ndarray) -> np.ndarray:
     """The paper's colour under this photo's lighting, everywhere on the page.
 
-    A quadratic surface per channel, fitted to the bare margins and gaps
-    between cells: a phone photo's light falls off smoothly, and the surface
-    then extends under the drawn cells, where no paper colour can be read
-    directly from a fully coloured-in area. Fitted twice, the second time
-    without samples darker than the first fit - a stray mark outside a cell.
+    A quadratic surface per channel: a phone photo's light falls off smoothly,
+    and the surface then extends under the drawing, where no paper colour can
+    be read directly from a fully coloured-in area. The samples cover the
+    whole face as well as the margins, since a page that is one big face
+    leaves little margin; each refit drops the samples darker than the last
+    fit - whatever the child drew there.
     """
-    samples = paper_samples(page_index)
-
-    if len(samples) < 30:
-        raise ValueError(f"page {page_index + 1}: only {len(samples)} paper samples; layout leaves no bare paper")
-
+    samples = paper_samples()
     blurred = cv2.medianBlur(page, paper_sample_window_px)
     points = np.array(samples) * pixels_per_mm
     colors = np.array([blurred[round(y), round(x)] for x, y in points], dtype=np.float64)
@@ -260,21 +290,62 @@ def paper_model(page: np.ndarray, page_index: int) -> np.ndarray:
         return np.stack([np.ones_like(u), u, v, u * u, u * v, v * v], axis=-1)
 
     design = terms(points[:, 0], points[:, 1])
-    first = np.linalg.lstsq(design, colors, rcond=None)[0]
-    kept = (colors >= design @ first - 25).all(axis=1)
-    fit = np.linalg.lstsq(design[kept], colors[kept], rcond=None)[0]
+    kept = np.ones(len(samples), dtype=bool)
+
+    for _ in range(paper_fit_passes):
+        fit = np.linalg.lstsq(design[kept], colors[kept], rcond=None)[0]
+        kept = (colors >= design @ fit - paper_reject_darker).all(axis=1)
+
+    if kept.sum() < paper_min_samples:
+        raise ValueError(f"only {kept.sum()} paper samples left; is the page in the photo, and lit?")
 
     grid_y, grid_x = np.mgrid[0 : page.shape[0], 0 : page.shape[1]].astype(np.float64)
 
     return np.clip(terms(grid_x, grid_y) @ fit, 1, 255)
 
 
-def cut_rect(placed: placed_cell) -> mm_rect:
-    return grown(placed.rect, -layout.cut_inset_mm)
+def is_base(placed: placed_cell) -> bool:
+    return placed.cell.region == layout.face_region
 
 
-def ink_layers(page: np.ndarray, paper: np.ndarray, rect: mm_rect) -> tuple[np.ndarray, np.ndarray]:
-    """(colour 0..1 as BGR, alpha 0..1) inside a cell, the paper removed."""
+def face_cut() -> mm_rect:
+    """Where every page is cut: the whole face, inside the frame's printed border."""
+    return grown(layout.frame_rect(), -layout.cut_inset_mm)
+
+
+def crop_shape(rect: mm_rect) -> tuple[int, int]:
+    return (
+        page_pixels(rect.bottom) - page_pixels(rect.top),
+        page_pixels(rect.right) - page_pixels(rect.left),
+    )
+
+
+def printed_mask(cut: mm_rect) -> np.ndarray:
+    """Where printed lines can show inside the cut: the frame's border, bowed in
+    along the cut's edge, and the dotted region lines with room for the lens."""
+    band_px = page_pixels(layout.guide_band_mm)
+    mask = np.zeros(crop_shape(cut), dtype=np.uint8)
+
+    for where in layout.part_regions:
+        left, top, right, bottom = pixel_bounds(layout.region_rect(where), cut)
+        cv2.rectangle(mask, (left, top), (right, bottom), 1, 2 * band_px)
+
+    return (mask == 1) | edge_band(mask.shape)
+
+
+def ink_layers(
+    page: np.ndarray,
+    paper: np.ndarray,
+    rect: mm_rect,
+    printed: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """(colour 0..1 as BGR, alpha 0..1) inside a cut, the paper removed.
+
+    printed: where printed lines can show (printed_mask). Ink lying almost
+    wholly there is the print, not drawing, and is dropped - a dash of a region
+    line, a bowed-in piece of the frame - while a stroke that crosses or runs
+    along a line keeps all of itself.
+    """
     rows = slice(page_pixels(rect.top), page_pixels(rect.bottom))
     columns = slice(page_pixels(rect.left), page_pixels(rect.right))
     seen = np.clip(page[rows, columns].astype(np.float64) / paper[rows, columns], 0, 1)
@@ -282,14 +353,18 @@ def ink_layers(page: np.ndarray, paper: np.ndarray, rect: mm_rect) -> tuple[np.n
     alpha = np.clip((strength - ink_low) / (ink_high - ink_low), 0, 1)
 
     solid = (alpha > 0.5).astype(np.uint8)
+    # A dash of a printed line touching a stroke would join it; on print,
+    # only ink thicker than the print counts.
+    thin = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (print_thin_px, print_thin_px))
+    solid = np.where(printed, cv2.morphologyEx(solid, cv2.MORPH_OPEN, thin), solid).astype(np.uint8)
     count, labels, stats, _ = cv2.connectedComponentsWithStats(solid, connectivity=8)
     min_blob_px = min_blob_mm2 * pixels_per_mm**2
-    in_edge_band = np.bincount(labels[edge_band(solid.shape)], minlength=count)
+    on_print = np.bincount(labels[printed], minlength=count)
     kept_labels = np.array(
         [False]
         + [
             stats[label, cv2.CC_STAT_AREA] >= min_blob_px
-            and not is_border_fragment(stats[label], in_edge_band[label])
+            and on_print[label] < printed_share * stats[label, cv2.CC_STAT_AREA]
             for label in range(1, count)
         ],
         dtype=bool,
@@ -369,7 +444,7 @@ def fill_enclosed(
     interiors = cv2.erode(drawn & (1 - outline), np.ones((9, 9), np.uint8)) == 1
 
     for label in range(1, count):
-        if stats[label, cv2.CC_STAT_AREA] < fill_min_hole_mm2 * pixels_per_mm**2:
+        if not (fill_min_hole_mm2 <= stats[label, cv2.CC_STAT_AREA] / pixels_per_mm**2 <= fill_max_area_mm2):
             continue
 
         region = labels == label
@@ -394,7 +469,9 @@ def fill_enclosed(
             target = fills[followed]
             keep = np.zeros(region.shape, dtype=bool)
         else:
-            interior = region & interiors
+            # Only what looks like paper says how the paper was tinted; ink
+            # drawn inside is not the tint.
+            interior = region & interiors & (alpha < 0.05)
 
             if not interior.any():
                 continue
@@ -479,39 +556,13 @@ def tint_of(absorbed: np.ndarray) -> np.ndarray:
     return cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR).reshape(3).astype(np.float64)
 
 
-def outlined(alpha: np.ndarray) -> np.ndarray:
-    """Only the outer band of each solid shape; its inside becomes transparent."""
-    width_px = round(outline_width_mm * pixels_per_mm)
-    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * width_px + 1, 2 * width_px + 1))
-    inside = cv2.erode((alpha > 0.5).astype(np.uint8), kernel)
-    soft_inside = cv2.GaussianBlur(inside.astype(np.float64), (5, 5), 0)
-
-    return alpha * (1 - soft_inside)
-
-
 def edge_band(shape: tuple[int, ...]) -> np.ndarray:
-    """True within border_fragment_band_mm of the cut's edge."""
-    band_px = round(border_fragment_band_mm * pixels_per_mm)
+    """True within border_band_mm of the cut's edge, where a printed border bowed in by the lens shows."""
+    band_px = round(border_band_mm * pixels_per_mm)
     band = np.ones(shape, dtype=bool)
     band[band_px:-band_px, band_px:-band_px] = False
 
     return band
-
-
-def is_border_fragment(stat: np.ndarray, pixels_in_edge_band: int) -> bool:
-    """A piece of the printed cell border that bowed into the cut.
-
-    A phone lens and a sheet that is not quite flat bend a cell's border by a
-    millimetre or two (2026-11-29, the first real photos: page 1's big cell,
-    page 2's eye cells), more than the cut inset allows for. Such a piece -
-    one side, or two sides joined at a corner - lies almost wholly in a thin
-    band along the cut's edge and runs long; a child's drawing that reaches
-    the edge still has most of itself inside.
-    """
-    width, height, area = (int(value) for value in stat[2:5])
-    long_px = border_fragment_long_mm * pixels_per_mm
-
-    return max(width, height) >= long_px and pixels_in_edge_band >= border_fragment_share * area
 
 
 def glow(color: np.ndarray) -> np.ndarray:
@@ -550,30 +601,81 @@ def trimmed_part(key: str, color: np.ndarray, alpha: np.ndarray, area: face_box)
     )
 
 
-def extract_cell(page: np.ndarray, paper: np.ndarray, placed: placed_cell) -> list[tuple[part, np.ndarray]]:
-    rect = cut_rect(placed)
-    color, inked = ink_layers(page, paper, rect)
-    alpha = outlined(inked) if placed.cell.key.startswith(outline_prefixes) else inked
-    face_area = placed.cell.face_area
-    inset_units = layout.cut_inset_mm / layout.mm_per_unit
+def stroke_owners(alpha: np.ndarray, cut: mm_rect) -> np.ndarray:
+    """For every pixel of the cut, whose it is: 0 the base, i + 1 the part_regions[i].
+
+    A stroke - connected ink - goes whole to the region holding most of it.
+    So the head outline, which passes through the brow and mouth regions, stays
+    in the base in one piece, and a mouth drawn a little past its dotted line
+    is still all mouth. Soft edges go with the stroke they border.
+    """
+    solid = (alpha > 0.5).astype(np.uint8)
+    count, labels = cv2.connectedComponents(solid, connectivity=8)
+    regions = np.zeros(solid.shape, dtype=np.uint8)
+
+    for index, where in enumerate(layout.part_regions):
+        left, top, right, bottom = pixel_bounds(layout.region_rect(where), cut)
+        regions[top:bottom, left:right] = index + 1
+
+    held = solid == 1
+    counts = np.stack(
+        [np.bincount(labels[held & (regions == index)], minlength=count) for index in range(len(layout.part_regions) + 1)]
+    )
+    owner_of_label = np.argmax(counts, axis=0).astype(np.uint8)
+
+    return owner_of_label[labels[nearest_pixel(held)]]
+
+
+def outlined(alpha: np.ndarray, color: np.ndarray) -> np.ndarray:
+    """Only the outer band of each colourless solid shape; its inside becomes transparent.
+
+    A solidly black-filled eye glows as a blob (outline_prefixes); a coloured
+    pupil drawn in it is not part of that fill and stays.
+    """
+    width_px = round(outline_width_mm * pixels_per_mm)
+    kernel = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * width_px + 1, 2 * width_px + 1))
+    colourless = np.abs(color - glow_bgr).max(axis=2) < outline_glow_tolerance
+    inside = cv2.erode(((alpha > 0.5) & colourless).astype(np.uint8), kernel)
+    # A thick drawn ring erodes to a thin centreline; only a real blob has an
+    # inside to hollow.
+    blob_px = round(outline_min_inside_mm * pixels_per_mm)
+    inside = cv2.morphologyEx(inside, cv2.MORPH_OPEN, cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (blob_px, blob_px)))
+    soft_inside = cv2.GaussianBlur(inside.astype(np.float64), (5, 5), 0)
+
+    return alpha * (1 - soft_inside)
+
+
+def extract_cell(
+    color: np.ndarray,
+    alpha: np.ndarray,
+    owners: np.ndarray,
+    cut: mm_rect,
+    placed: placed_cell,
+) -> list[tuple[part, np.ndarray]]:
+    owner = 0 if is_base(placed) else layout.part_regions.index(placed.cell.region) + 1
+    mine = alpha * (owners == owner)
+    taken = outlined(mine, color) if placed.cell.key.startswith(outline_prefixes) else mine
+    # Where the cut sits on the face, in units.
+    face_area = layout.face_region.face_area
     area = face_box(
-        face_area.left + inset_units,
-        face_area.top + inset_units,
-        face_area.width - 2 * inset_units,
-        face_area.height - 2 * inset_units,
+        face_area.left + (cut.left - layout.frame_rect().left) / layout.mm_per_unit,
+        face_area.top + (cut.top - layout.frame_rect().top) / layout.mm_per_unit,
+        cut.width / layout.mm_per_unit,
+        cut.height / layout.mm_per_unit,
     )
 
     if not placed.cell.split:
-        pieces = [(placed.cell.key, color, alpha, area)]
+        pieces = [(placed.cell.key, color, taken, area)]
     else:
-        middle = alpha.shape[1] // 2
+        # Split on the face's centre line.
+        middle = page_pixels(layout.face_to_page(layout.face_point(placed.cell.region.anchor.x, 0))[0]) - page_pixels(cut.left)
         half_units = middle / pixels_per_unit
         pieces = [
-            (f"{placed.cell.key}_left", color[:, :middle], alpha[:, :middle], area),
+            (f"{placed.cell.key}_left", color[:, :middle], taken[:, :middle], area),
             (
                 f"{placed.cell.key}_right",
                 color[:, middle:],
-                alpha[:, middle:],
+                taken[:, middle:],
                 face_box(area.left + half_units, area.top, area.width - half_units, area.height),
             ),
         ]
@@ -581,15 +683,31 @@ def extract_cell(page: np.ndarray, paper: np.ndarray, placed: placed_cell) -> li
     return [result for result in (trimmed_part(*piece) for piece in pieces) if result is not None]
 
 
+def pixel_bounds(rect: mm_rect, within: mm_rect) -> tuple[int, int, int, int]:
+    """(left, top, right, bottom) of rect in the pixels of a crop of within, clipped to it."""
+    width = page_pixels(within.right) - page_pixels(within.left)
+    height = page_pixels(within.bottom) - page_pixels(within.top)
+
+    return (
+        min(max(page_pixels(rect.left) - page_pixels(within.left), 0), width),
+        min(max(page_pixels(rect.top) - page_pixels(within.top), 0), height),
+        min(max(page_pixels(rect.right) - page_pixels(within.left), 0), width),
+        min(max(page_pixels(rect.bottom) - page_pixels(within.top), 0), height),
+    )
+
+
 def extract_page(image: np.ndarray, homography: np.ndarray, page_index: int) -> list[tuple[part, np.ndarray]]:
+    """The whole face is read once; each part the page takes is the strokes its region owns."""
     page = flatten(image, homography)
-    paper = paper_model(page, page_index)
+    cut = face_cut()
+    color, alpha = ink_layers(page, paper_model(page), cut, printed_mask(cut))
+    owners = stroke_owners(alpha, cut)
 
     return [
         result
         for placed in layout.placed_cells()
         if placed.page_index == page_index
-        for result in extract_cell(page, paper, placed)
+        for result in extract_cell(color, alpha, owners, cut, placed)
     ]
 
 

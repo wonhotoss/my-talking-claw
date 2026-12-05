@@ -4,7 +4,7 @@
 
 Print at 100% (actual size) if the printer dialog offers it. Scaling to fit
 does no harm - the extractor measures the page from its corner markers - but
-the parts would then be drawn a little smaller than the cells promise.
+the parts would then be drawn a little smaller than the regions promise.
 """
 
 import sys
@@ -14,7 +14,7 @@ import cv2
 import pymupdf
 
 from sheet import current_face, layout
-from sheet.layout import face_point, mm_rect, placed_cell
+from sheet.layout import face_point, mm_rect
 
 
 points_per_mm = 72 / 25.4
@@ -65,54 +65,47 @@ def draw_marker(target: pymupdf.Page, rect: mm_rect, marker: int) -> None:
     shape.commit()
 
 
-def draw_cell_frame(target: pymupdf.Page, placed: placed_cell) -> None:
-    rect = placed.rect
+def line(shape: pymupdf.Shape, start: tuple[float, float], end: tuple[float, float]) -> None:
+    shape.draw_line(pymupdf.Point(pt(start[0]), pt(start[1])), pymupdf.Point(pt(end[0]), pt(end[1])))
+
+
+def draw_face_frame(target: pymupdf.Page) -> None:
+    """The face's border with centre ticks outside it: the base is cut inside the border."""
+    rect = layout.frame_rect()
     center_x = rect.left + rect.width / 2
     center_y = rect.top + rect.height / 2
     tick = layout.tick_length_mm
     shape = target.new_shape()
     shape.draw_rect(pt_rect(rect))
-
-    for start, end in (
-        ((center_x, rect.top - tick), (center_x, rect.top)),
-        ((center_x, rect.bottom), (center_x, rect.bottom + tick)),
-        ((rect.left - tick, center_y), (rect.left, center_y)),
-        ((rect.right, center_y), (rect.right + tick, center_y)),
-    ):
-        shape.draw_line(pymupdf.Point(pt(start[0]), pt(start[1])), pymupdf.Point(pt(end[0]), pt(end[1])))
-
+    line(shape, (center_x, rect.top - tick), (center_x, rect.top))
+    line(shape, (center_x, rect.bottom), (center_x, rect.bottom + tick))
+    line(shape, (rect.left - tick, center_y), (rect.left, center_y))
+    line(shape, (rect.right, center_y), (rect.right + tick, center_y))
     shape.finish(color=border_rgb, width=pt(0.4))
     shape.commit()
 
-    target.insert_textbox(pt_rect(placed.label_rect), placed.cell.label, fontname=font, fontsize=12, align=0)
+
+# The part regions inside the face: every one dotted faintly, so the child
+# keeps each part where it goes on every page; the ones this page takes in
+# longer, darker dashes. The extractor paints these lines out again.
+untaken_guide = {"color": (0.72, 0.72, 0.72), "width": 0.3, "dashes_mm": (0.8, 1.8)}
+taken_guide = {"color": (0.4, 0.4, 0.4), "width": 0.45, "dashes_mm": (3.0, 2.0)}
 
 
-def draw_base_guides(target: pymupdf.Page, placed: placed_cell) -> None:
-    """Where the eyes and mouth will sit, as labelled ticks outside the base cell's border."""
-    rect = placed.rect
-    tick = layout.tick_length_mm
-    eye_y = layout.face_to_page(placed, current_face.eye_centers[0])[1]
-    mouth_y = layout.face_to_page(placed, layout.mouth_anchor)[1]
-    eye_xs = [layout.face_to_page(placed, center)[0] for center in current_face.eye_centers]
-    marks = [
-        ("눈", (rect.right, eye_y), (rect.right + tick, eye_y)),
-        ("입", (rect.right, mouth_y), (rect.right + tick, mouth_y)),
-        *[("눈", (x, rect.bottom), (x, rect.bottom + tick)) for x in eye_xs],
-    ]
-    shape = target.new_shape()
+def draw_region_guides(target: pymupdf.Page, sheet_page: layout.page) -> None:
+    taken = {taken_cell.region.name for taken_cell in sheet_page.cells}
 
-    for _, start, end in marks:
-        shape.draw_line(pymupdf.Point(pt(start[0]), pt(start[1])), pymupdf.Point(pt(end[0]), pt(end[1])))
-
-    shape.finish(color=border_rgb, width=pt(0.4))
-    shape.commit()
-
-    for text, _, end in marks:
-        target.insert_text(pymupdf.Point(pt(end[0] + 0.8), pt(end[1] + 3.5)), text, fontname=font, fontsize=8, color=hint_rgb)
+    for where in layout.part_regions:
+        style = taken_guide if where.name in taken else untaken_guide
+        on, off = style["dashes_mm"]
+        shape = target.new_shape()
+        shape.draw_rect(pt_rect(layout.region_rect(where)))
+        shape.finish(color=style["color"], width=pt(style["width"]), dashes=f"[{pt(on):.2f} {pt(off):.2f}] 0")
+        shape.commit()
 
 
-def to_point(placed: placed_cell, point: face_point) -> pymupdf.Point:
-    x, y = layout.face_to_page(placed, point)
+def to_point(point: face_point) -> pymupdf.Point:
+    x, y = layout.face_to_page(point)
 
     return pymupdf.Point(pt(x), pt(y))
 
@@ -121,24 +114,24 @@ def units_to_pt(units: float) -> float:
     return pt(units * layout.mm_per_unit)
 
 
-def draw_eyes(target: pymupdf.Page, placed: placed_cell, ry: float) -> None:
+def draw_eyes(target: pymupdf.Page, ry: float) -> None:
     shape = target.new_shape()
 
     for center in current_face.eye_centers:
-        corner_a = to_point(placed, face_point(center.x - current_face.eye_rx, center.y - ry))
-        corner_b = to_point(placed, face_point(center.x + current_face.eye_rx, center.y + ry))
+        corner_a = to_point(face_point(center.x - current_face.eye_rx, center.y - ry))
+        corner_b = to_point(face_point(center.x + current_face.eye_rx, center.y + ry))
         shape.draw_oval(pymupdf.Rect(corner_a, corner_b))
 
     shape.finish(color=current_face.ink_rgb, fill=current_face.ink_rgb, width=0)
     shape.commit()
 
 
-def draw_brows(target: pymupdf.Page, placed: placed_cell) -> None:
+def draw_brows(target: pymupdf.Page) -> None:
     # closePath would turn each line into a closed subpath, which has no caps.
     shape = target.new_shape()
 
     for start, end in current_face.brow_lines:
-        shape.draw_line(to_point(placed, start), to_point(placed, end))
+        shape.draw_line(to_point(start), to_point(end))
 
     shape.finish(
         color=current_face.ink_rgb,
@@ -149,12 +142,12 @@ def draw_brows(target: pymupdf.Page, placed: placed_cell) -> None:
     shape.commit()
 
 
-def draw_mouth(target: pymupdf.Page, placed: placed_cell, shapes: current_face.face_shapes, shape_key: str) -> None:
+def draw_mouth(target: pymupdf.Page, shapes: current_face.face_shapes, shape_key: str) -> None:
     mouth = shapes.visemes[shape_key] if shape_key in shapes.visemes else shapes.moods[shape_key]
     shape = target.new_shape()
 
     for curve in current_face.mouth_curves(shapes, mouth):
-        shape.draw_bezier(*(to_point(placed, point) for point in curve))
+        shape.draw_bezier(*(to_point(point) for point in curve))
 
     shape.finish(
         color=current_face.ink_rgb,
@@ -167,46 +160,37 @@ def draw_mouth(target: pymupdf.Page, placed: placed_cell, shapes: current_face.f
     shape.commit()
 
 
-def draw_cheeks(target: pymupdf.Page, placed: placed_cell) -> None:
+def draw_cheeks(target: pymupdf.Page) -> None:
     shape = target.new_shape()
 
     for center in current_face.cheek_centers:
-        shape.draw_circle(to_point(placed, center), units_to_pt(current_face.cheek_radius))
+        shape.draw_circle(to_point(center), units_to_pt(current_face.cheek_radius))
 
     shape.finish(color=None, fill=current_face.cheek_rgb(), width=0)
     shape.commit()
 
 
-def draw_example(target: pymupdf.Page, placed: placed_cell, shapes: current_face.face_shapes) -> None:
-    key = placed.cell.key
-    eye_ry = {
-        "eyes_open": current_face.eye_ry_open,
-        "eyes_half": current_face.eye_ry_half,
-        "eyes_closed": current_face.eye_ry_closed,
-    }
+eye_ry = {
+    "eyes_open": current_face.eye_ry_open,
+    "eyes_half": current_face.eye_ry_half,
+    "eyes_closed": current_face.eye_ry_closed,
+}
 
-    if key == "base":
-        draw_cheeks(target, placed)
-    elif key in eye_ry:
-        draw_eyes(target, placed, eye_ry[key])
-    elif key == "brows":
-        draw_brows(target, placed)
-    elif key.startswith("mouth_"):
-        draw_mouth(
-            target,
-            placed,
-            shapes,
-            placed.cell.visemes[0] if placed.cell.visemes else key.removeprefix("mouth_"),
-        )
-    else:
-        raise ValueError(f"no example drawing for cell {key}")
+
+def draw_example(target: pymupdf.Page, sheet_page: layout.page, shapes: current_face.face_shapes) -> None:
+    """Today's face as this page asks for it, whole."""
+    draw_cheeks(target)
+    draw_brows(target)
+    draw_eyes(target, eye_ry[sheet_page.example_eyes])
+    draw_mouth(target, shapes, sheet_page.example_mouth)
 
 
 def render(example: bool) -> pymupdf.Document:
     document = pymupdf.open()
     font_path = font_file()
     shapes = current_face.load_face_shapes()
-    cells = layout.placed_cells()
+    marker_inner = layout.margin_mm + layout.marker_size_mm + 4
+    text_width = layout.page_width_mm - 2 * marker_inner
 
     for page_index, sheet_page in enumerate(layout.pages):
         target = document.new_page(width=pt(layout.page_width_mm), height=pt(layout.page_height_mm))
@@ -215,15 +199,22 @@ def render(example: bool) -> pymupdf.Document:
         for corner, rect in enumerate(layout.marker_rects()):
             draw_marker(target, rect, layout.marker_id(page_index, corner))
 
-        marker_inner = layout.margin_mm + layout.marker_size_mm + 4
-        heading = mm_rect(marker_inner, layout.margin_mm, layout.page_width_mm - 2 * marker_inner, 18)
-        subtitle = "예시 — 지금 얼굴" if example else "그려 주세요"
-        target.insert_textbox(pt_rect(heading), f"{sheet_page.title}\n{subtitle}", fontname=font, fontsize=15, align=1)
+        title = f"{sheet_page.title}  (예시: 지금 얼굴)" if example else sheet_page.title
+        target.insert_textbox(
+            pt_rect(mm_rect(marker_inner, layout.margin_mm, text_width, 9)), title, fontname=font, fontsize=16, align=1
+        )
+        target.insert_textbox(
+            pt_rect(mm_rect(marker_inner, layout.margin_mm + 10, text_width, 16)),
+            f"{sheet_page.description}\n가져가는 칸: {layout.taken_labels(sheet_page)}",
+            fontname=font,
+            fontsize=11,
+            align=1,
+        )
 
         footer = mm_rect(
             marker_inner,
             layout.page_height_mm - layout.margin_mm - layout.marker_size_mm + 2,
-            layout.page_width_mm - 2 * marker_inner,
+            text_width,
             12,
         )
         target.insert_textbox(
@@ -235,14 +226,11 @@ def render(example: bool) -> pymupdf.Document:
             align=1,
         )
 
-        for placed in (placed for placed in cells if placed.page_index == page_index):
-            draw_cell_frame(target, placed)
+        draw_face_frame(target)
+        draw_region_guides(target, sheet_page)
 
-            if placed.cell.key == "base":
-                draw_base_guides(target, placed)
-
-            if example:
-                draw_example(target, placed, shapes)
+        if example:
+            draw_example(target, sheet_page, shapes)
 
     return document
 
@@ -255,7 +243,10 @@ def main(arguments: list[str]) -> None:
     out_dir.mkdir(parents=True, exist_ok=True)
 
     for name, example in (("blank.pdf", False), ("example.pdf", True)):
-        render(example).save(out_dir / name)
+        document = render(example)
+        # Only the glyphs used, not the whole Korean font on every page (12 MB -> well under 1 MB).
+        document.subset_fonts()
+        document.save(out_dir / name, garbage=4, deflate=True)
         print(f"wrote {out_dir / name}")
 
 

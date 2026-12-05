@@ -151,7 +151,7 @@ def test_a_bowed_cell_border_is_not_taken_for_drawing() -> None:
     # A drawing that reaches the edge stays.
     cv2.circle(page, (extract.page_pixels(rect.left + 6), extract.page_pixels(40)), extract.page_pixels(8), (40, 40, 200), -1)
 
-    _, alpha = extract.ink_layers(page, paper, rect)
+    _, alpha = extract.ink_layers(page, paper, rect, extract.edge_band(extract.crop_shape(rect)))
     band = extract.page_pixels(2)
 
     assert alpha[:, -band:].max() == 0
@@ -191,7 +191,7 @@ def faint_fill_page(tint_bgr: tuple[int, int, int]) -> tuple[np.ndarray, np.ndar
 def test_a_lightly_colored_in_mouth_is_filled_with_its_tint() -> None:
     # Light pink pencil: green loses ~7%, red and blue ~5%, no pixel past the ink threshold.
     page, paper, rect = faint_fill_page((224, 218, 223))
-    color, alpha = extract.ink_layers(page, paper, rect)
+    color, alpha = extract.ink_layers(page, paper, rect, np.zeros(extract.crop_shape(rect), dtype=bool))
     y, x = extract.page_pixels(35 - rect.top), extract.page_pixels(40 - rect.left)
 
     assert alpha[y, x] == pytest.approx(1, abs=0.01)
@@ -201,7 +201,7 @@ def test_a_lightly_colored_in_mouth_is_filled_with_its_tint() -> None:
 
 def test_an_empty_ring_stays_hollow() -> None:
     page, paper, rect = faint_fill_page((235, 235, 235))
-    _, alpha = extract.ink_layers(page, paper, rect)
+    _, alpha = extract.ink_layers(page, paper, rect, np.zeros(extract.crop_shape(rect), dtype=bool))
     y, x = extract.page_pixels(35 - rect.top), extract.page_pixels(40 - rect.left)
 
     assert alpha[y, x] == 0
@@ -230,7 +230,7 @@ def test_a_patchily_colored_in_strawberry_is_filled_by_colour_group() -> None:
     cv2.fillPoly(page, [leaves.astype(np.int32)], (70, 190, 120))
     page = np.clip(page + random.normal(0, 3, page.shape), 0, 255).astype(np.uint8)
 
-    color, alpha = extract.ink_layers(page, np.full(page.shape, 235.0), rect)
+    color, alpha = extract.ink_layers(page, np.full(page.shape, 235.0), rect, np.zeros(extract.crop_shape(rect), dtype=bool))
 
     def at(x_mm: float, y_mm: float) -> np.ndarray:
         return color[extract.page_pixels(y_mm - rect.top), extract.page_pixels(x_mm - rect.left)]
@@ -277,3 +277,73 @@ def test_coloured_ink_keeps_its_hue_and_is_lifted() -> None:
     for before, after in zip(inks[0], glowing[0]):
         assert after.max() == pytest.approx(extract.glow_min_value, abs=1e-3)
         assert bgr_hue(after) == pytest.approx(bgr_hue(before), abs=1.0)
+
+
+def test_the_base_is_the_face_without_its_parts(example_parts) -> None:
+    """Page 1 of the example draws the whole face; the base keeps only the cheeks."""
+    radius = current_face.cheek_radius
+    left_cheek, right_cheek = current_face.cheek_centers
+
+    assert_box_near(
+        example_parts["base"][0].box,
+        left_cheek.x - radius,
+        left_cheek.y - radius,
+        right_cheek.x + radius,
+        right_cheek.y + radius,
+    )
+
+
+def test_a_version_1_sheet_is_not_read_as_this_one() -> None:
+    assert layout.page_of_marker(3) is None
+    assert layout.page_of_marker(layout.marker_id(0, 0)) == (0, 0)
+    assert layout.page_of_marker(layout.marker_id(len(layout.pages), 0)) is None
+
+
+def test_each_stroke_goes_whole_to_the_region_holding_most_of_it() -> None:
+    """A head outline crosses the brow and mouth regions but is the base's; a
+    mouth drawn a little past its dotted line is still all mouth."""
+    import cv2
+
+    cut = extract.face_cut()
+    alpha = np.zeros(extract.crop_shape(cut))
+
+    def at(point: layout.face_point) -> tuple[int, int]:
+        x, y = layout.face_to_page(point)
+        return extract.page_pixels(x) - extract.page_pixels(cut.left), extract.page_pixels(y) - extract.page_pixels(cut.top)
+
+    def units(value: float) -> int:
+        return round(value * extract.pixels_per_unit)
+
+    cv2.ellipse(alpha, at(layout.face_point(200, 195)), (units(140), units(125)), 0, 0, 360, 1.0, units(4))
+    mouth = layout.mouth_region.face_area
+    # Wider than the mouth region by 10 units on each side.
+    cv2.ellipse(alpha, at(layout.face_point(200, 268)), (units(mouth.width / 2 + 10), units(20)), 0, 0, 360, 1.0, -1)
+
+    owners = extract.stroke_owners(alpha, cut)
+    mouth_owner = layout.part_regions.index(layout.mouth_region) + 1
+
+    # The outline where it runs through the brow region, and the bottom of it inside the mouth region.
+    assert owners[at(layout.face_point(200, 70))[::-1]] == 0
+    assert owners[at(layout.face_point(200, 318))[::-1]] == 0
+    # The mouth's tips outside its region.
+    assert owners[at(layout.face_point(mouth.left - 5, 268))[::-1]] == mouth_owner
+
+
+def test_only_a_colourless_blob_is_hollowed_not_a_ring_or_a_pupil() -> None:
+    import cv2
+
+    size = extract.page_pixels(40)
+    alpha = np.zeros((size, size))
+    color = np.zeros((size, size, 3)) + extract.glow_bgr
+    blob, ring, pupil = (100, 200), (300, 200), (200, 300)
+    cv2.circle(alpha, blob, 60, 1.0, -1)
+    cv2.circle(alpha, ring, 60, 1.0, 30)
+    cv2.circle(alpha, pupil, 60, 1.0, -1)
+    cv2.circle(color, pupil, 60, (0.9, 0.4, 0.1), -1)
+
+    outlined = extract.outlined(alpha, color)
+
+    assert outlined[blob[1], blob[0]] == 0
+    assert outlined[blob[1], blob[0] - 58] > 0.9
+    assert outlined[ring[1], ring[0] - 45] > 0.9
+    assert outlined[pupil[1], pupil[0]] == 1
