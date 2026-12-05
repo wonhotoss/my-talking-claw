@@ -6,7 +6,12 @@
       "WebSearch",
       "WebFetch",
       "Read",
-      "Edit(/**)"
+      "Edit(/**)",
+      "mcp__device__media_search",
+      "mcp__device__media_play",
+      "mcp__device__media_control",
+      "mcp__device__media_volume",
+      "mcp__device__media_status"
     ],
     "deny": [
       "Edit(/.claude/**)",

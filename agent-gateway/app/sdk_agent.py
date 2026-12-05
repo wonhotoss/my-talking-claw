@@ -8,6 +8,7 @@ operator edits with Claude Code itself:
       CLAUDE.md             operating rules, speech rules, file conventions (brain may edit)
       system.md             map of the whole device: what it can and cannot do (brain may edit)
       persona.md, memory.md who it is, what it remembers (brain edits by voice)
+      media.md              what it knows about playing media (brain edits; device_tools.py)
       host.json             optional host knobs, e.g. the wait notice (brain may edit)
       requests.md           what the brain asks the operator for (brain writes)
       system-prompt.md      optional; replaces the minimal default system prompt
@@ -30,6 +31,7 @@ import dataclasses
 import datetime
 import json
 import os
+import shutil
 import sys
 from collections.abc import AsyncIterator
 from pathlib import Path
@@ -47,6 +49,8 @@ from claude_agent_sdk import (
 
 from app import home_history
 from app.claude_agent import agent_line
+from app.device_tools import device_server, server_name
+from app.media import make_media_player
 from app.sentences import sentence_splitter
 
 weekday_names = ["월", "화", "수", "목", "금", "토", "일"]
@@ -271,6 +275,19 @@ def require_trusted_home(home: Path) -> None:
         )
 
 
+def device_servers(media_mac: str) -> dict:
+    """The in-process MCP servers for the session: none without a media speaker."""
+    if media_mac == "":
+        return {}
+
+    yt_dlp = shutil.which("yt-dlp")
+
+    if yt_dlp is None:
+        raise FileNotFoundError("MEDIA_BT_MAC is set but yt-dlp is not on PATH (uv tool install \"yt-dlp[default]\")")
+
+    return {server_name: device_server(make_media_player(media_mac, yt_dlp))}
+
+
 class sdk_agent:
     """Same interface as claude_agent (stream / respond), different host.
 
@@ -279,12 +296,16 @@ class sdk_agent:
     - BRAIN_HOME    (required) the brain's home directory, see the module docstring
     - CLAUDE_BIN    (optional) path to the claude executable; default: on PATH
     - CLAUDE_MODEL  (optional) overrides the home's settings.json model
+    - MEDIA_BT_MAC  (optional) the media speaker's Bluetooth address; set, the
+                    session gets the device tools (device_tools.py, media.py).
+                    yt-dlp must then be on PATH
     """
 
     def __init__(self) -> None:
         self.home = Path(os.environ["BRAIN_HOME"]).resolve()
         self.cli_path = os.environ.get("CLAUDE_BIN", "") or None
         self.model = os.environ.get("CLAUDE_MODEL", "") or None
+        self.mcp_servers = device_servers(os.environ.get("MEDIA_BT_MAC", ""))
         self.session_file = self.home / "session.json"
         self.wait_notice = read_wait_notice(self.home)
         self.client: ClaudeSDKClient | None = None
@@ -322,6 +343,8 @@ class sdk_agent:
             # The home's .claude/settings.json and CLAUDE.md; never the operator's
             # own ~/.claude - the brain must not inherit a developer's tool rules.
             setting_sources=["project"],
+            # Defined here, allowed by the home's settings.json (mcp__device__*).
+            mcp_servers=self.mcp_servers,
             resume=resume,
             # Sentence-level early output: text deltas while the model writes.
             include_partial_messages=True,

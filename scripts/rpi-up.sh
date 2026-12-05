@@ -40,6 +40,9 @@ push_token="${PUSH_TOKEN:-day8-push}"
 # day-10: the brain's home (brain-home.example copied here, trusted once with `claude`).
 brain_home="${BRAIN_HOME:-$HOME/claw-home}"
 agent_brain="${AGENT_BRAIN:-sdk}"
+# The media speaker (Clova, 다음-개선-후보.md 1-3): set, the brain gets the media tools
+# (agent-gateway/app/media.py). MEDIA_BT_MAC= (empty) leaves the brain without them.
+media_bt_mac="${MEDIA_BT_MAC-58:65:E6:CC:CC:C8}"
 whisper_model="${WHISPER_MODEL:-base}"
 whisper_beam_size="${WHISPER_BEAM_SIZE:-1}"
 # Azure by default since day-11 (end of speech -> first sound ~3.3 s against 14.5 s local).
@@ -155,7 +158,7 @@ tmux send-keys -t "$session:voice" \
 
 tmux new-window -t "$session" -n gateway -c "$repo/agent-gateway"
 tmux send-keys -t "$session:gateway" \
-  "AGENT_PAIRING_CODE=000000 AGENT_BRAIN=$agent_brain BRAIN_HOME=$brain_home \
+  "AGENT_PAIRING_CODE=000000 AGENT_BRAIN=$agent_brain BRAIN_HOME=$brain_home MEDIA_BT_MAC=$media_bt_mac \
 DEVICE_PUSH_URL=http://127.0.0.1:8000/api/push DEVICE_PUSH_TOKEN=$push_token \
 uv run uvicorn app.server:app --host 127.0.0.1 --port $gateway_port" C-m
 
