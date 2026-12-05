@@ -51,10 +51,11 @@ playing = {
 }
 
 
+# Replies keyed by the first two words: "bluetoothctl info", "bluetoothctl connect", "pw-cli ls".
 def make_player(mpv: fake_mpv, replies: dict[str, tuple[int, str, str]], calls: list[list[str]]) -> media_player:
     async def run(argv: list[str], timeout_seconds: float) -> tuple[int, str, str]:
         calls.append(argv)
-        return replies[argv[0]]
+        return replies[" ".join(argv[:2])]
 
     return media_player(mac, "/home/u/.local/bin/yt-dlp", mpv, run)
 
@@ -88,18 +89,47 @@ def test_parse_search_takes_five_entries_and_fills_missing_urls() -> None:
 def test_play_connects_the_speaker_and_waits_for_its_node_first() -> None:
     mpv = fake_mpv(playing, loads=True)
     calls: list[list[str]] = []
-    player = make_player(mpv, {"bluetoothctl": (0, "Connection successful", ""), "pw-cli": (0, node_listing, "")}, calls)
+    replies = {
+        "bluetoothctl info": (0, "Connected: no", ""),
+        "bluetoothctl connect": (0, "Connection successful", ""),
+        "pw-cli ls": (0, node_listing, ""),
+    }
+    player = make_player(mpv, replies, calls)
 
     assert asyncio.run(player.play("https://www.youtube.com/watch?v=abc")) is True
-    assert calls == [["bluetoothctl", "connect", mac], ["pw-cli", "ls", "Node"]]
+    assert calls == [["bluetoothctl", "info", mac], ["bluetoothctl", "connect", mac], ["pw-cli", "ls", "Node"]]
     assert mpv.loaded == ["https://www.youtube.com/watch?v=abc"]
+
+
+def test_an_already_connected_speaker_is_not_connected_again() -> None:
+    # `bluetoothctl connect` on it fails with br-connection-busy (RPi 2026-12-05).
+    mpv = fake_mpv(playing, loads=True)
+    calls: list[list[str]] = []
+    replies = {"bluetoothctl info": (0, "Connected: yes", ""), "pw-cli ls": (0, node_listing, "")}
+    player = make_player(mpv, replies, calls)
+
+    assert asyncio.run(player.play("ytsearch1:화사")) is True
+    assert calls == [["bluetoothctl", "info", mac], ["pw-cli", "ls", "Node"]]
+
+
+def test_busy_while_connecting_still_plays_once_the_node_is_there() -> None:
+    mpv = fake_mpv(playing, loads=True)
+    replies = {
+        "bluetoothctl info": (0, "Connected: no", ""),
+        "bluetoothctl connect": (1, "Failed to connect: org.bluez.Error.Failed br-connection-busy", ""),
+        "pw-cli ls": (0, node_listing, ""),
+    }
+    player = make_player(mpv, replies, [])
+
+    assert asyncio.run(player.play("ytsearch1:화사")) is True
 
 
 def test_no_clova_node_means_no_play() -> None:
     # Pinned output with the node gone may fall back to the ReSpeaker (unverified):
     # never start mpv then.
     mpv = fake_mpv(playing, loads=True)
-    player = make_player(mpv, {"bluetoothctl": (0, "", ""), "pw-cli": (0, "only alsa_output", "")}, [])
+    replies = {"bluetoothctl info": (0, "Connected: yes", ""), "pw-cli ls": (0, "only alsa_output", "")}
+    player = make_player(mpv, replies, [])
 
     with pytest.raises(media_error, match="소리 출력이 안 보여요"):
         asyncio.run(player.play("https://www.youtube.com/watch?v=abc"))
@@ -108,9 +138,14 @@ def test_no_clova_node_means_no_play() -> None:
 
 
 def test_a_speaker_that_is_off_is_said_so() -> None:
-    player = make_player(fake_mpv(playing, loads=True), {"bluetoothctl": (1, "Failed to connect", "")}, [])
+    replies = {
+        "bluetoothctl info": (0, "Connected: no", ""),
+        "bluetoothctl connect": (1, "Failed to connect: org.bluez.Error.Failed br-connection-create-socket", ""),
+        "pw-cli ls": (0, "only alsa_output", ""),
+    }
+    player = make_player(fake_mpv(playing, loads=True), replies, [])
 
-    with pytest.raises(media_error, match="연결하지 못했어요"):
+    with pytest.raises(media_error, match="연결하지 못했어요.*create-socket"):
         asyncio.run(player.play("ytsearch1:화사"))
 
 
@@ -160,7 +195,8 @@ def test_descriptions_for_the_brain() -> None:
 
 def test_a_failing_tool_answers_in_words_with_is_error() -> None:
     mpv = fake_mpv(playing, loads=False)
-    player = make_player(mpv, {"bluetoothctl": (0, "", ""), "pw-cli": (0, node_listing, "")}, [])
+    replies = {"bluetoothctl info": (0, "Connected: yes", ""), "pw-cli ls": (0, node_listing, "")}
+    player = make_player(mpv, replies, [])
     tools = {tool.name: tool for tool in media_tools(player)}
 
     result = asyncio.run(tools["media_play"].handler({"url": "https://www.youtube.com/channel/x/live"}))

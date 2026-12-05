@@ -8,7 +8,8 @@ it searches, picks, plays, controls and asks what is playing.
 - mpv runs idle with an IPC socket and is started on the first play. It is a
   child of the gateway, so it stops with the stack.
 - The output is pinned to the Clova node. Before every play the speaker is
-  connected (`bluetoothctl connect`, ~2 s): it does not reconnect by itself after
+  connected unless it already is (`bluetoothctl connect`, ~2 s; on a connected
+  speaker it fails with br-connection-busy): it does not reconnect by itself after
   a power cycle, and with it gone the default output falls back to the ReSpeaker,
   where music would fight the audio loop for the device.
 - YouTube goes through yt-dlp (user decision 2026-12-05, aware of the terms).
@@ -255,10 +256,15 @@ class media_player:
         return parse_search(stdout)
 
     async def connect_speaker(self) -> None:
-        code, stdout, stderr = await self.run(["bluetoothctl", "connect", self.mac], connect_timeout_seconds)
+        # Asked first: `bluetoothctl connect` on a speaker that is already
+        # connected fails with br-connection-busy (BlueZ 5.82, RPi 2026-12-05).
+        _, info, _ = await self.run(["bluetoothctl", "info", self.mac], connect_timeout_seconds)
+        refused = ""
 
-        if code != 0:
-            raise media_error(f"미디어 스피커(클로바)에 연결하지 못했어요. 켜져 있나요? ({(stdout + stderr).strip()[-200:]})")
+        if "Connected: yes" not in info:
+            code, stdout, stderr = await self.run(["bluetoothctl", "connect", self.mac], connect_timeout_seconds)
+            # Not final: a connection already on its way is also "busy". The node decides.
+            refused = "" if code == 0 else (stdout + stderr).strip()[-200:]
 
         # The output node appears a moment after the link. Without it, whether a
         # pinned --audio-device falls back to the default (the ReSpeaker) is
@@ -272,6 +278,9 @@ class media_player:
                 return
 
             await asyncio.sleep(node_wait_seconds)
+
+        if refused != "":
+            raise media_error(f"미디어 스피커(클로바)에 연결하지 못했어요. 켜져 있나요? ({refused})")
 
         raise media_error("미디어 스피커(클로바)에 연결은 됐는데 소리 출력이 안 보여요")
 
