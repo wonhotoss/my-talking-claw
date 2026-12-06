@@ -55,7 +55,13 @@
   .prompt { font-size: 88px; font-weight: 800; line-height: 1.1; color: var(--accent); }
   .prompt.long { font-size: 44px; color: var(--text); }
   .question { font-size: 40px; font-weight: 700; }
-  .question::before { content: "♪ 다음 "; color: var(--ask); font-size: 24px; vertical-align: middle; }
+  .question::before { content: "♪ 차임 뒤 "; color: var(--ask); font-size: 24px; vertical-align: middle; }
+  /* Calling then asking: the line to say now is big, the other one steps back. */
+  .question.later { color: var(--dim); font-size: 30px; }
+  .said { font-size: 32px; font-weight: 700; color: var(--dim); }
+  .said::after { content: " ✓"; color: var(--ok); }
+  /* 50px: the longest question ("내일 아침 일곱 시에 깨워 줘.", ~600px) fits one line at 800px with room for font differences. */
+  .prompt.asked { font-size: 50px; color: var(--ask); }
   .chips { display: flex; flex-wrap: wrap; justify-content: center; gap: 10px; }
   .chip { background: var(--panel); border-radius: 999px; padding: 6px 16px; font-size: 24px; }
   .band {
@@ -107,6 +113,9 @@
     .prompt { font-size: 64px; }
     .prompt.long { font-size: 30px; }
     .question { font-size: 28px; }
+    .question.later { font-size: 22px; }
+    .said { font-size: 24px; }
+    .prompt.asked { font-size: 34px; }
     .blocks { grid-template-columns: repeat(2, 1fr); }
     button { font-size: 20px; }
     button .key { display: none; }
@@ -213,9 +222,14 @@
   function drawItem(state) {
     const item = state.item;
     const [word, question] = item.prompt;
+    // "딸기님 ... 질문": while recording, the line to say now is the big one -
+    // the word until the chime, then the question (the cue "질문하세요" comes
+    // right after the chime).
+    const asking = question && state.phase === "recording" && state.status.startsWith("질문");
+    const calling = question && state.phase === "recording" && !asking;
     const nodes = [el("div", "kind", item.kind)];
-    nodes.push(el("div", word.length > 8 ? "prompt long" : "prompt", word));
-    if (question) nodes.push(el("div", "question", question));
+    nodes.push(el("div", asking ? "said" : word.length > 8 ? "prompt long" : "prompt", word));
+    if (question) nodes.push(el("div", asking ? "prompt asked" : calling ? "question later" : "question", question));
     const chips = el("div", "chips");
     for (const chip of item.chips) chips.append(el("span", "chip", chip));
     nodes.push(chips);
