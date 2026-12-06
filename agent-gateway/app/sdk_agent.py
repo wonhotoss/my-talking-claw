@@ -434,6 +434,29 @@ class sdk_agent:
             if isinstance(sdk_message, ResultMessage):
                 write_session_id(self.session_file, sdk_message.session_id)
 
+    async def context_tokens(self) -> int:
+        async with self.lock:
+            client = await self.connect()
+            return (await client.get_context_usage())["totalTokens"]
+
+    async def compact(self) -> None:
+        """The CLI's /compact: the conversation so far becomes a summary of itself.
+
+        Under the turn lock, so a turn that arrives meanwhile waits for it - about
+        a minute at 230k tokens (2026-12-06 live: 228,789 -> 29,578 tokens in 56 s,
+        same session id, persona and memories intact).
+        """
+        async with self.lock:
+            client = await self.connect()
+            await client.query("/compact")
+
+            async for sdk_message in client.receive_response():
+                if isinstance(sdk_message, ResultMessage):
+                    write_session_id(self.session_file, sdk_message.session_id)
+
+                    if sdk_message.is_error:
+                        raise RuntimeError(f"/compact failed: {sdk_message.result}")
+
     async def respond(self, message: str) -> str:
         lines = [line async for line in self.stream(message)]
         errors = [line.text for line in lines if line.type == "error"]

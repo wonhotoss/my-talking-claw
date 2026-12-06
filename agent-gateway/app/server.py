@@ -14,6 +14,7 @@ from pydantic import BaseModel
 
 from app import home_history
 from app.claude_agent import agent_line, claude_agent
+from app.compactor import compact_policy, compactor
 from app.scheduler import scheduler
 from app.switcher import device_events, launch_script, switch_timing, switcher
 
@@ -99,6 +100,12 @@ async def lifespan(_: FastAPI):
                         lambda target: launch_script(switch_script, target),
                         switch_timing(settle_seconds=3.0, limit_seconds=60.0, stale_seconds=120.0),
                     ).run(schedule_poll_seconds)
+                ),
+                asyncio.create_task(
+                    compactor(
+                        agent,
+                        compact_policy(start_hour=3, end_hour=5, above_tokens=100_000, interval_seconds=600.0),
+                    ).run()
                 ),
             ]
 
