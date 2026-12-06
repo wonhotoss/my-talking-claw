@@ -292,7 +292,9 @@ class media_player:
         await self.connect_speaker()
         await self.mpv.ensure_running()
 
-        return await self.mpv.load(url, load_timeout_seconds)
+        # mpv opens a bare "ytsearch1:..." as a file ("No such file"); the ytdl://
+        # prefix hands it to yt-dlp (RPi 2026-12-06).
+        return await self.mpv.load(f"ytdl://{url}" if url.startswith("ytsearch") else url, load_timeout_seconds)
 
     def require_running(self) -> None:
         if not self.mpv.running:

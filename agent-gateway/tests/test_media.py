@@ -110,6 +110,8 @@ def test_an_already_connected_speaker_is_not_connected_again() -> None:
 
     assert asyncio.run(player.play("ytsearch1:화사")) is True
     assert calls == [["bluetoothctl", "info", mac], ["pw-cli", "ls", "Node"]]
+    # A bare ytsearch is opened as a file by mpv; ytdl:// hands it to yt-dlp.
+    assert mpv.loaded == ["ytdl://ytsearch1:화사"]
 
 
 def test_busy_while_connecting_still_plays_once_the_node_is_there() -> None:
