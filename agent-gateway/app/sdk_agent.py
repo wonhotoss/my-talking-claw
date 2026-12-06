@@ -345,6 +345,12 @@ class sdk_agent:
             setting_sources=["project"],
             # Defined here, allowed by the home's settings.json (mcp__device__*).
             mcp_servers=self.mcp_servers,
+            # Measured 2026-12-06 (RPi, 10 prompts x 2): first sentence p50 3.0 s -> 2.05 s.
+            # The operator's claude.ai connectors (Notion, Slack, Drive, ~150 tools)
+            # are not the brain's; their names sat in every turn's context. Without
+            # them, tool search only costs a silent round trip (1-2 s) the first
+            # time each tool is used, so every schema is loaded up front instead.
+            env={"ENABLE_CLAUDEAI_MCP_SERVERS": "false", "ENABLE_TOOL_SEARCH": "false"},
             resume=resume,
             # Sentence-level early output: text deltas while the model writes.
             include_partial_messages=True,
