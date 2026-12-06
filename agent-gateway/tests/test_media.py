@@ -2,11 +2,21 @@ import asyncio
 import json
 from typing import Any
 
+import httpx
 import pytest
 
 from app import media
 from app.device_tools import describe_items, describe_status, media_tools
-from app.media import media_error, media_item, media_player, media_status, parse_search, search_target, sink_for
+from app.media import (
+    media_error,
+    media_item,
+    media_player,
+    media_status,
+    parse_search,
+    radio_stations,
+    search_target,
+    sink_for,
+)
 
 mac = "58:65:E6:CC:CC:C8"
 node_listing = 'id 77, type PipeWire:Interface:Node/3\n node.name = "bluez_output.58_65_E6_CC_CC_C8.1"\n'
@@ -19,6 +29,7 @@ class fake_mpv:
         self.loads = loads
         self.commands: list[tuple] = []
         self.loaded: list[str] = []
+        self.load_options: list[str] = []
 
     async def ensure_running(self) -> None:
         self.running = True
@@ -29,8 +40,9 @@ class fake_mpv:
     async def command(self, *args: Any) -> Any:
         self.commands.append(args)
 
-    async def load(self, url: str, timeout_seconds: float) -> bool:
+    async def load(self, url: str, options: str, timeout_seconds: float) -> bool:
         self.loaded.append(url)
+        self.load_options.append(options)
 
         if not self.loads:
             raise media_error("틀지 못했어요 (loading failed)")
@@ -51,13 +63,26 @@ playing = {
 }
 
 
+connected = {"bluetoothctl info": (0, "Connected: yes", ""), "pw-cli ls": (0, node_listing, "")}
+
+
+async def no_fetch(url: str) -> str:
+    raise AssertionError(f"unexpected fetch: {url}")
+
+
 # Replies keyed by the first two words: "bluetoothctl info", "bluetoothctl connect", "pw-cli ls".
 def make_player(mpv: fake_mpv, replies: dict[str, tuple[int, str, str]], calls: list[list[str]]) -> media_player:
+    return make_radio_player(mpv, replies, calls, no_fetch)
+
+
+def make_radio_player(
+    mpv: fake_mpv, replies: dict[str, tuple[int, str, str]], calls: list[list[str]], fetch: media.url_fetcher
+) -> media_player:
     async def run(argv: list[str], timeout_seconds: float) -> tuple[int, str, str]:
         calls.append(argv)
         return replies[" ".join(argv[:2])]
 
-    return media_player(mac, "/home/u/.local/bin/yt-dlp", mpv, run)
+    return media_player(mac, "/home/u/.local/bin/yt-dlp", mpv, run, fetch)
 
 
 @pytest.fixture(autouse=True)
@@ -96,7 +121,7 @@ def test_play_connects_the_speaker_and_waits_for_its_node_first() -> None:
     }
     player = make_player(mpv, replies, calls)
 
-    assert asyncio.run(player.play("https://www.youtube.com/watch?v=abc")) is True
+    assert asyncio.run(player.play_youtube("https://www.youtube.com/watch?v=abc")) is True
     assert calls == [["bluetoothctl", "info", mac], ["bluetoothctl", "connect", mac], ["pw-cli", "ls", "Node"]]
     assert mpv.loaded == ["https://www.youtube.com/watch?v=abc"]
 
@@ -108,7 +133,7 @@ def test_an_already_connected_speaker_is_not_connected_again() -> None:
     replies = {"bluetoothctl info": (0, "Connected: yes", ""), "pw-cli ls": (0, node_listing, "")}
     player = make_player(mpv, replies, calls)
 
-    assert asyncio.run(player.play("ytsearch1:화사")) is True
+    assert asyncio.run(player.play_youtube("ytsearch1:화사")) is True
     assert calls == [["bluetoothctl", "info", mac], ["pw-cli", "ls", "Node"]]
     # A bare ytsearch is opened as a file by mpv; ytdl:// hands it to yt-dlp.
     assert mpv.loaded == ["ytdl://ytsearch1:화사"]
@@ -123,7 +148,7 @@ def test_busy_while_connecting_still_plays_once_the_node_is_there() -> None:
     }
     player = make_player(mpv, replies, [])
 
-    assert asyncio.run(player.play("ytsearch1:화사")) is True
+    assert asyncio.run(player.play_youtube("ytsearch1:화사")) is True
 
 
 def test_no_clova_node_means_no_play() -> None:
@@ -134,7 +159,7 @@ def test_no_clova_node_means_no_play() -> None:
     player = make_player(mpv, replies, [])
 
     with pytest.raises(media_error, match="소리 출력이 안 보여요"):
-        asyncio.run(player.play("https://www.youtube.com/watch?v=abc"))
+        asyncio.run(player.play_youtube("https://www.youtube.com/watch?v=abc"))
 
     assert mpv.loaded == []
 
@@ -148,14 +173,94 @@ def test_a_speaker_that_is_off_is_said_so() -> None:
     player = make_player(fake_mpv(playing, loads=True), replies, [])
 
     with pytest.raises(media_error, match="연결하지 못했어요.*create-socket"):
-        asyncio.run(player.play("ytsearch1:화사"))
+        asyncio.run(player.play_youtube("ytsearch1:화사"))
 
 
-def test_only_web_urls_and_searches_are_played() -> None:
-    player = make_player(fake_mpv(playing, loads=True), {}, [])
+def test_only_youtube_addresses_and_searches_are_played_as_youtube() -> None:
+    mpv = fake_mpv(playing, loads=True)
+    player = make_player(mpv, connected, [])
 
-    with pytest.raises(media_error):
-        asyncio.run(player.play("/etc/passwd"))
+    # The 12-06 failure: a radio address given to the YouTube tool.
+    for url in ("/etc/passwd", "https://sminiplay.imbc.com/aacplay.ashx?channel=sfm", "https://youtube.com.evil.example/x"):
+        with pytest.raises(media_error, match="media_radio"):
+            asyncio.run(player.play_youtube(url))
+
+    for url in ("https://youtu.be/abc", "https://music.youtube.com/watch?v=abc", "ytsearch5:재즈"):
+        asyncio.run(player.play_youtube(url))
+
+    assert mpv.loaded == ["https://youtu.be/abc", "https://music.youtube.com/watch?v=abc", "ytdl://ytsearch5:재즈"]
+    assert mpv.load_options == ["", "", ""]
+
+
+def test_a_fixed_station_plays_its_address_under_its_name() -> None:
+    mpv = fake_mpv(playing, loads=True)
+    player = make_radio_player(mpv, connected, [], no_fetch)
+
+    assert asyncio.run(player.play_radio("cbs_music_fm")) is True
+    assert mpv.loaded == ["https://m-aac.cbs.co.kr/mweb_cbs939/_definst_/cbs939.stream/playlist.m3u8"]
+    assert mpv.load_options == ["force-media-title=CBS 음악FM"]
+
+
+def test_token_stations_ask_their_broadcaster_on_every_play() -> None:
+    pages = {
+        "https://sminiplay.imbc.com/aacplay.ashx?channel=sfm&agent=webapp": "https://mbc.example/sfm.m3u8?_lsu_sa_=1",
+        "https://cfpwwwapi.kbs.co.kr/api/v1/landing/live/channel_code/21": json.dumps(
+            {"channel_item": [{"service_url": "https://kbs.example/21.m3u8?Policy=x"}]}
+        ),
+        "https://apis.sbs.co.kr/play-api/1.0/livestream/powerpc/powerfm?protocol=hls&ssl=Y": "https://sbs.example/p.m3u8?token=y",
+    }
+    asked: list[str] = []
+
+    async def fetch(url: str) -> str:
+        asked.append(url)
+        return pages[url]
+
+    mpv = fake_mpv(playing, loads=True)
+    player = make_radio_player(mpv, connected, [], fetch)
+
+    for station in ("mbc_standard_fm", "kbs_1radio", "sbs_power_fm", "kbs_1radio"):
+        asyncio.run(player.play_radio(station))
+
+    assert asked == list(pages) + ["https://cfpwwwapi.kbs.co.kr/api/v1/landing/live/channel_code/21"]
+    assert mpv.loaded == [
+        "https://mbc.example/sfm.m3u8?_lsu_sa_=1",
+        "https://kbs.example/21.m3u8?Policy=x",
+        "https://sbs.example/p.m3u8?token=y",
+        "https://kbs.example/21.m3u8?Policy=x",
+    ]
+
+
+def test_a_broadcaster_that_does_not_give_an_address_is_named() -> None:
+    async def down(url: str) -> str:
+        raise httpx.ConnectError("connection refused")
+
+    async def changed(url: str) -> str:
+        return json.dumps({"channel_item": []})
+
+    async def html(url: str) -> str:
+        return "<html>점검 중</html>"
+
+    mpv = fake_mpv(playing, loads=True)
+
+    with pytest.raises(media_error, match="MBC FM4U 서버에서 방송 주소를 받지 못했어요.*ConnectError"):
+        asyncio.run(make_radio_player(mpv, connected, [], down).play_radio("mbc_fm4u"))
+
+    with pytest.raises(media_error, match="KBS 쿨FM\\(2FM\\) 서버에서 방송 주소를 받지 못했어요.*IndexError"):
+        asyncio.run(make_radio_player(mpv, connected, [], changed).play_radio("kbs_cool_fm"))
+
+    with pytest.raises(media_error, match="SBS 러브FM 서버가 방송 주소 대신 다른 걸 줬어요"):
+        asyncio.run(make_radio_player(mpv, connected, [], html).play_radio("sbs_love_fm"))
+
+    with pytest.raises(media_error, match="모르는 방송국"):
+        asyncio.run(make_radio_player(mpv, connected, [], html).play_radio("bbs_fm"))
+
+    assert mpv.loaded == []
+
+
+def test_station_names_can_be_media_titles() -> None:
+    # mpv per-file options are comma-separated.
+    assert all("," not in entry.label for entry in radio_stations.values())
+    assert len(radio_stations) == 26
 
 
 def test_controls_and_volume_need_something_playing() -> None:
@@ -201,15 +306,19 @@ def test_a_failing_tool_answers_in_words_with_is_error() -> None:
     player = make_player(mpv, replies, [])
     tools = {tool.name: tool for tool in media_tools(player)}
 
-    result = asyncio.run(tools["media_play"].handler({"url": "https://www.youtube.com/channel/x/live"}))
+    result = asyncio.run(tools["media_youtube"].handler({"url": "https://www.youtube.com/channel/x/live"}))
 
     assert result["is_error"] is True
     assert "틀지 못했어요" in result["content"][0]["text"]
 
     mpv.loads = True
     mpv.running = True
-    ok = asyncio.run(tools["media_play"].handler({"url": "https://www.youtube.com/watch?v=abc"}))
+    ok = asyncio.run(tools["media_youtube"].handler({"url": "https://www.youtube.com/watch?v=abc"}))
 
     assert "is_error" not in ok
     assert ok["content"][0]["text"].startswith("재생 중: Good Goodbye")
-    assert set(tools) == {"media_search", "media_play", "media_control", "media_volume", "media_status"}
+    assert set(tools) == {"media_search", "media_youtube", "media_radio", "media_control", "media_volume", "media_status"}
+
+    radio = asyncio.run(tools["media_radio"].handler({"station": "cbs_music_fm"}))
+
+    assert "is_error" not in radio

@@ -8,7 +8,8 @@
       "Read",
       "Edit(/**)",
       "mcp__device__media_search",
-      "mcp__device__media_play",
+      "mcp__device__media_youtube",
+      "mcp__device__media_radio",
       "mcp__device__media_control",
       "mcp__device__media_volume",
       "mcp__device__media_status"
