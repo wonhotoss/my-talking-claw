@@ -6,8 +6,9 @@ import httpx
 import pytest
 
 from app import media
-from app.device_tools import describe_items, describe_status, media_tools
+from app.device_tools import control_done, describe_items, describe_status, media_tools
 from app.media import (
+    controls,
     media_error,
     media_item,
     media_player,
@@ -279,6 +280,29 @@ def test_controls_and_volume_need_something_playing() -> None:
 
     with pytest.raises(media_error):
         asyncio.run(player.set_volume(150))
+
+
+class stopping_mpv(fake_mpv):
+    async def command(self, *args: Any) -> Any:
+        await super().command(*args)
+
+        if args == ("stop",):
+            self.properties = {**self.properties, "idle-active": True}
+
+
+def test_control_says_what_it_did_before_the_status() -> None:
+    mpv = stopping_mpv(playing, loads=True)
+    mpv.running = True
+    tools = {tool.name: tool for tool in media_tools(make_player(mpv, {}, []))}
+
+    def control(action: str) -> str:
+        return asyncio.run(tools["media_control"].handler({"action": action}))["content"][0]["text"]
+
+    # 12-06: after a stop the status alone was read as "it was already off".
+    assert control("pause") == "일시정지했어요.\n" + describe_status(asyncio.run(make_player(mpv, {}, []).status()))
+    assert control("stop") == "정지했어요.\n재생 중인 것 없음."
+    assert control("stop") == "원래 재생 중인 것이 없었어요.\n재생 중인 것 없음."
+    assert set(control_done) == set(controls)
 
 
 def test_status_is_none_when_idle_or_not_started() -> None:

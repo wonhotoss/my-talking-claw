@@ -21,6 +21,13 @@ from claude_agent_sdk.types import McpSdkServerConfig
 from app.media import controls, media_error, media_item, media_player, media_status, radio_stations, search_kinds
 
 server_name = "device"
+control_done = {
+    "pause": "일시정지했어요.",
+    "resume": "다시 재생해요.",
+    "stop": "정지했어요.",
+    "next": "다음으로 넘겼어요.",
+    "previous": "이전으로 돌아갔어요.",
+}
 
 
 def clock(seconds: float | None) -> str:
@@ -95,9 +102,13 @@ def media_tools(player: media_player) -> list:
     async def radio(args: dict) -> str:
         return await played(await player.play_radio(args["station"]))
 
+    # The status alone after a stop is "재생 중인 것 없음.", which the brain read
+    # as "it was already off" (12-06 19:28 and 20:46). Say what was done first.
     async def control(args: dict) -> str:
+        before = await player.status()
         await player.control(args["action"])
-        return describe_status(await player.status())
+        done = "원래 재생 중인 것이 없었어요." if before is None else control_done[args["action"]]
+        return f"{done}\n{describe_status(await player.status())}"
 
     async def volume(args: dict) -> str:
         await player.set_volume(args["level"])
